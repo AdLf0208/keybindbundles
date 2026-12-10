@@ -1,0 +1,13 @@
+id = "keybindbundles"
+name = "KeyBind Bundles"
+version = "0.1.2"
+description = """Bundle keybinds into a radial menu: register the mod's two controls keys, create and edit bundles, paint a radial overlay whose bookmarked wedge is highlighted, and dispatch the chosen mapping when a bundle is triggered."""
+authors = ["Matyrobbrt (original mod), AdLf0208 (Rust port)"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
