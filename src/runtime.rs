@@ -12,6 +12,13 @@ use std::cmp::Ordering;
 /// The mod id and resource namespace.
 pub const MOD_ID: &str = "keybindbundles";
 
+/// The client config file the mod registers in the game's `config/` folder
+/// (`Config::new(MOD_ID, ConfigKind::Client, ..).file(CONFIG_FILE)`). The jar
+/// keeps its bundle list as JSON and its four options in NeoForge's client
+/// config; the port keeps both in this one JSON document, which it parses
+/// itself (the pin hands a registered config's text to the mod).
+pub const CONFIG_FILE: &str = "keybindbundles-client.json";
+
 /// The two key mappings the jar registers (`ModKeyBindBundles`).
 pub const OPEN_SCREEN_ID: &str = "open_screen";
 pub const OPEN_SCREEN_DEFAULT: &str = "key.keyboard.k";
@@ -44,6 +51,17 @@ pub enum Direction {
     CounterClockwise,
 }
 
+/// The move direction a screen click's GLFW modifier bits select: bit 1 is
+/// shift, and upstream shift+click moves counter-clockwise; anything else
+/// (plain click, other modifiers only) moves clockwise.
+pub fn direction_for_modifiers(modifiers: u32) -> Direction {
+    if modifiers & 1 != 0 {
+        Direction::CounterClockwise
+    } else {
+        Direction::Clockwise
+    }
+}
+
 /// One entry of a bundle: the mapping name, its title and the item icon id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyEntry {
@@ -69,12 +87,34 @@ pub struct Manager {
     /// physical key held (`KeyBindBundleManager.getBundleName`); slice 1 sets it
     /// explicitly with `select` and defaults it to the first bundle added.
     active: Option<String>,
+    /// `KBClientConfig.ignoreInvalidKeyChecks` (jar default false = strict):
+    /// when on, entries may name a mapping the pin cannot dispatch.
+    ignore_invalid_key_checks: bool,
 }
 
 /// Whether `key` is a vanilla mapping the pin lets a mod dispatch. The two keys
 /// the mod registers itself are not dispatch targets: they open its screens.
 pub fn is_dispatchable(key: &str) -> bool {
     VANILLA_MAPPINGS.contains(&key)
+}
+
+/// The mappings the key-selection overlay offers: exactly the nine the pin's
+/// `ClientHost::mapping` answers. The jar's overlay lists every loaded
+/// `KeyMapping`; this catalogue is the recorded deviation.
+pub fn picker_mappings() -> &'static [&'static str] {
+    &VANILLA_MAPPINGS
+}
+
+/// Resolve a key-selection overlay choice to the mapping it names. Only the
+/// offered catalogue resolves; anything else (e.g. `not.a.mapping`) is
+/// refused, so the overlay can never fill the mapping field with a key the
+/// trigger cannot dispatch.
+pub fn pick_mapping(choice: &str) -> Result<&'static str, String> {
+    VANILLA_MAPPINGS
+        .iter()
+        .copied()
+        .find(|mapping| *mapping == choice)
+        .ok_or_else(|| format!("{choice:?} is not a mapping the pin can dispatch"))
 }
 
 /// The overlay a bundle key paints when the bundle has a choice to make.
@@ -95,6 +135,10 @@ pub struct RadialMenu {
     pub trigger_on_release: bool,
     /// The mapping armed for the next release, when `trigger_on_release` holds.
     pub armed: Option<String>,
+    /// The in-memory `clipMouseToMenu` option (jar default false). The
+    /// physical cursor clamp it names has no SDK surface at this pin; the
+    /// option itself is session state like `toggleMenu`.
+    pub clip_mouse_to_menu: bool,
 }
 
 impl RadialMenu {
@@ -164,6 +208,37 @@ impl RadialMenu {
         let centre_x = 0.5 + radians.cos() * 0.14;
         let centre_y = 0.5 + radians.sin() * 0.14;
         Some([centre_x - 0.03, centre_y - 0.05, 0.06, 0.10])
+    }
+}
+
+/// The three `KBClientConfig` options the radial overlay keeps; the fourth,
+/// `ignoreInvalidKeyChecks`, lives on the manager beside the entries it
+/// governs, and all four are persisted in the client config.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientOptions {
+    /// `KBClientConfig.toggleMenu`: a press toggles the ring instead of holding it.
+    pub toggle_menu: bool,
+    /// `KBClientConfig.triggerKeymappingOnRelease`: a ring commits on release.
+    pub trigger_keymapping_on_release: bool,
+    /// `KBClientConfig.clipMouseToMenu`: the option behind the (unported) clamp.
+    pub clip_mouse_to_menu: bool,
+}
+
+impl ClientOptions {
+    /// The options the live overlay holds, for serialising.
+    pub fn from_radial(radial: &RadialMenu) -> Self {
+        Self {
+            toggle_menu: radial.toggle,
+            trigger_keymapping_on_release: radial.trigger_on_release,
+            clip_mouse_to_menu: radial.clip_mouse_to_menu,
+        }
+    }
+
+    /// Applies decoded options to the live overlay (its open/armed state stays).
+    pub fn apply_to(self, radial: &mut RadialMenu) {
+        radial.toggle = self.toggle_menu;
+        radial.trigger_on_release = self.trigger_keymapping_on_release;
+        radial.clip_mouse_to_menu = self.clip_mouse_to_menu;
     }
 }
 
@@ -416,9 +491,21 @@ impl Manager {
         self.bundle(id)
     }
 
-    /// Append an entry. Its key must name a mapping the pin publishes, and a
-    /// bundle cannot hold the same mapping twice (two bindings of one physical
-    /// key would make the radial choice ambiguous).
+    /// The in-memory `ignoreInvalidKeyChecks` option (jar default false).
+    pub fn ignore_invalid_key_checks(&self) -> bool {
+        self.ignore_invalid_key_checks
+    }
+
+    /// Set the in-memory `ignoreInvalidKeyChecks` option.
+    pub fn set_ignore_invalid_key_checks(&mut self, ignore: bool) {
+        self.ignore_invalid_key_checks = ignore;
+    }
+
+    /// Append an entry. Its key must name a mapping the pin publishes, unless
+    /// `ignoreInvalidKeyChecks` is on, in which case an unreachable mapping is
+    /// stored and a later trigger discovers it cannot be clicked. A bundle
+    /// cannot hold the same mapping twice (two bindings of one physical key
+    /// would make the radial choice ambiguous), and an empty name never lands.
     pub fn add_entry(
         &mut self,
         id: &str,
@@ -426,7 +513,10 @@ impl Manager {
         title: &str,
         icon: &str,
     ) -> Result<(), String> {
-        if !is_dispatchable(key) {
+        if key.is_empty() {
+            return Err("a mapping name cannot be empty".to_owned());
+        }
+        if !self.ignore_invalid_key_checks && !is_dispatchable(key) {
             return Err(format!("{key:?} is not a mapping the pin can dispatch"));
         }
         let bundle = self
@@ -441,6 +531,124 @@ impl Manager {
             icon: icon.to_owned(),
         });
         Ok(())
+    }
+
+    /// The edit-screen add route: append the typed mapping name to the active
+    /// bundle, with the title defaulting to the name itself and the stone
+    /// icon the command route uses. Returns the stored mapping name. The
+    /// strict/lenient rule is `add_entry`'s, so a refusal adds nothing.
+    pub fn add_entry_to_active(&mut self, key: &str) -> Result<String, String> {
+        let key = key.trim();
+        let id = self
+            .active
+            .clone()
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        self.add_entry(&id, key, key, "minecraft:stone")?;
+        Ok(key.to_owned())
+    }
+
+    /// The edit-screen Remove route: delete the active bundle's bookmarked
+    /// entry (upstream shift-click on that entry), returning its mapping
+    /// name. `remove_entry` clamps a dangling bookmark to the new last
+    /// index (saturating at 0 for an emptied bundle).
+    pub fn remove_bookmarked_from_active(&mut self) -> Result<String, String> {
+        let id = self
+            .active
+            .clone()
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        let bundle = self
+            .bundle(&id)
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        let removed = bundle
+            .entries
+            .get(bundle.bookmark)
+            .map(|entry| entry.key.clone())
+            .ok_or_else(|| "no entry to remove".to_owned())?;
+        if !self.remove_entry(&id, bundle.bookmark) {
+            return Err("no entry to remove".to_owned());
+        }
+        Ok(removed)
+    }
+
+    /// The edit-screen title route (upstream `EditKeyScreen.onClose`):
+    /// replace the active bundle's bookmarked entry title, keeping its
+    /// mapping key immutable. Returns the entry's key for the notice.
+    /// An empty (trimmed) title is refused and changes nothing.
+    pub fn set_bookmarked_title_in_active(&mut self, title: &str) -> Result<String, String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("a title cannot be empty".to_owned());
+        }
+        let id = self
+            .active
+            .clone()
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        let bundle = self
+            .bundle_mut(&id)
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        let entry = bundle
+            .entries
+            .get_mut(bundle.bookmark)
+            .ok_or_else(|| "no entry to title".to_owned())?;
+        entry.title = title.to_owned();
+        Ok(entry.key.clone())
+    }
+
+    /// The edit-screen icon route (upstream `EditKeyScreen.onClose`):
+    /// replace the active bundle's bookmarked entry icon, keeping its
+    /// mapping key and title immutable. `None`, an empty id or air clears
+    /// the icon (the jar's parse-or-AIR fallback). Returns the entry's key
+    /// for the notice.
+    pub fn set_bookmarked_icon_in_active(&mut self, icon: Option<&str>) -> Result<String, String> {
+        let icon = icon
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "minecraft:air" && *id != "air");
+        let id = self
+            .active
+            .clone()
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        let bundle = self
+            .bundle_mut(&id)
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        let entry = bundle
+            .entries
+            .get_mut(bundle.bookmark)
+            .ok_or_else(|| "no entry to icon".to_owned())?;
+        entry.icon = icon.unwrap_or_default().to_owned();
+        Ok(entry.key.clone())
+    }
+
+    /// The edit-screen Move route, clockwise: see
+    /// `move_bookmarked_in_active`.
+    pub fn move_bookmarked_clockwise_in_active(&mut self) -> Result<String, String> {
+        self.move_bookmarked_in_active(Direction::Clockwise)
+    }
+
+    /// The edit-screen Move route: swap the active bundle's bookmarked entry
+    /// one step in `direction` (upstream right-click clockwise, shift+right
+    /// counter-clockwise). The bookmark follows its entry (the port's
+    /// `move_entry` rule). Returns the moved mapping name; a bundle with
+    /// fewer than two entries refuses.
+    pub fn move_bookmarked_in_active(&mut self, direction: Direction) -> Result<String, String> {
+        let id = self
+            .active
+            .clone()
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        let bundle = self
+            .bundle(&id)
+            .ok_or_else(|| "no bundle selected".to_owned())?;
+        if bundle.entries.len() < 2 {
+            return Err("no entry to move".to_owned());
+        }
+        let moved = bundle
+            .entries
+            .get(bundle.bookmark)
+            .map(|entry| entry.key.clone())
+            .ok_or_else(|| "no entry to move".to_owned())?;
+        if !self.move_entry(&id, bundle.bookmark, direction) {
+            return Err("no entry to move".to_owned());
+        }
+        Ok(moved)
     }
 
     /// Remove an entry, keeping the bookmark in range.
@@ -535,108 +743,313 @@ impl Manager {
     /// Serialise the bundle list in the jar's codec shape (id, name, entries,
     /// bookmark). Written and read by the small strict JSON codec below.
     pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"bundles\":[");
+        let mut out = String::from("{\"bundles\":");
+        self.push_bundles(&mut out);
+        out.push('}');
+        out
+    }
+
+    /// Append the jar's bundle array (id, name, entries, bookmark) to `out`.
+    /// Shared by the jar codec and the client config so the bundle shape has
+    /// one writer.
+    fn push_bundles(&self, out: &mut String) {
+        out.push('[');
         for (i, bundle) in self.bundles.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             out.push_str("{\"id\":");
-            push_json_string(&mut out, &bundle.id);
+            push_json_string(out, &bundle.id);
             out.push_str(",\"name\":");
-            push_json_string(&mut out, &bundle.name);
+            push_json_string(out, &bundle.name);
             out.push_str(",\"entries\":[");
             for (j, entry) in bundle.entries.iter().enumerate() {
                 if j > 0 {
                     out.push(',');
                 }
                 out.push_str("{\"key\":");
-                push_json_string(&mut out, &entry.key);
+                push_json_string(out, &entry.key);
                 out.push_str(",\"title\":");
-                push_json_string(&mut out, &entry.title);
+                push_json_string(out, &entry.title);
                 out.push_str(",\"icon\":");
-                push_json_string(&mut out, &entry.icon);
+                push_json_string(out, &entry.icon);
                 out.push('}');
             }
             out.push_str("],\"bookmark\":");
             out.push_str(&bundle.bookmark.to_string());
             out.push('}');
         }
-        out.push_str("]}");
-        out
+        out.push(']');
     }
 
     /// Decode a bundle list written by [`Self::to_json`]. Any other shape is an
     /// error rather than a half-built manager: a malformed file must not silently
     /// drop the player's bundles.
     pub fn from_json(input: &str) -> Result<Self, String> {
-        let mut parser = JsonParser::new(input);
-        let value = parser.value()?;
-        parser.space();
-        if parser.pos != parser.src.len() {
-            return Err("trailing bytes after the bundle list".to_owned());
-        }
+        let value = parse_json_document(input)?;
         let root = value.as_object().ok_or("the root is not an object")?;
         if root.len() != 1 || root[0].0 != "bundles" {
             return Err("the root must hold only a bundles array".to_owned());
         }
-        let items = root[0].1.as_array().ok_or("bundles is not an array")?;
-        let mut bundles = Vec::with_capacity(items.len());
-        for item in items {
-            let fields = item.as_object().ok_or("a bundle is not an object")?;
-            if fields.len() != 4 {
-                return Err("a bundle needs id, name, entries and bookmark".to_owned());
-            }
-            let mut id = None;
-            let mut name = None;
-            let mut entries = None;
-            let mut bookmark = None;
-            for (key, value) in fields {
-                match key.as_str() {
-                    "id" => id = Some(value.as_string().ok_or("id is not a string")?),
-                    "name" => name = Some(value.as_string().ok_or("name is not a string")?),
-                    "entries" => entries = Some(value.as_array().ok_or("entries is not an array")?),
-                    "bookmark" => {
-                        bookmark = Some(value.as_number().ok_or("bookmark is not a number")?)
-                    }
-                    other => return Err(format!("unknown bundle field {other:?}")),
-                }
-            }
-            let entries = entries.ok_or("a bundle has no entries")?;
-            let mut key_entries = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let fields = entry.as_object().ok_or("an entry is not an object")?;
-                if fields.len() != 3 {
-                    return Err("an entry needs key, title and icon".to_owned());
-                }
-                let mut key = None;
-                let mut title = None;
-                let mut icon = None;
-                for (field, value) in fields {
-                    match field.as_str() {
-                        "key" => key = Some(value.as_string().ok_or("key is not a string")?),
-                        "title" => title = Some(value.as_string().ok_or("title is not a string")?),
-                        "icon" => icon = Some(value.as_string().ok_or("icon is not a string")?),
-                        other => return Err(format!("unknown entry field {other:?}")),
-                    }
-                }
-                key_entries.push(KeyEntry {
-                    key: key.ok_or("an entry has no key")?.to_owned(),
-                    title: title.ok_or("an entry has no title")?.to_owned(),
-                    icon: icon.ok_or("an entry has no icon")?.to_owned(),
-                });
-            }
-            bundles.push(Bundle {
-                id: id.ok_or("a bundle has no id")?.to_owned(),
-                name: name.ok_or("a bundle has no name")?.to_owned(),
-                entries: key_entries,
-                bookmark: bookmark.ok_or("a bundle has no bookmark")? as usize,
-            });
-        }
+        let bundles = parse_bundles(root[0].1.as_array().ok_or("bundles is not an array")?)?;
         Ok(Self {
             active: bundles.last().map(|bundle| bundle.id.clone()),
             bundles,
+            ignore_invalid_key_checks: false,
         })
     }
+}
+
+/// The jar's `EditBoxScreen`: a one-field dialog with a Done button, opened
+/// from the edit screen. Its only use in the artefact creates a new key bundle
+/// from the typed name (`KeyBindListModification` opens it with the callback
+/// that calls `KeyBindBundleManager.add`), so a commit goes through the
+/// manager's own add rule and the dialog closes only on success: a refused
+/// name stays editable.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NameEditor {
+    open: bool,
+}
+
+impl NameEditor {
+    /// A closed dialog.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the dialog is showing.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Opens the dialog (the edit screen's New bundle action).
+    pub fn open(&mut self) {
+        self.open = true;
+    }
+
+    /// Closes it without committing (Escape).
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Commit the typed name as a new bundle, the jar's `EditBoxScreen`
+    /// callback. Closes on success and returns the stored name; a refusal
+    /// (empty or duplicate) leaves the dialog open and the manager unchanged.
+    pub fn commit(&mut self, manager: &mut Manager, text: &str) -> Result<String, String> {
+        if !self.open {
+            return Err("the edit box is closed".to_owned());
+        }
+        manager.add(text)?;
+        self.open = false;
+        Ok(text.trim().to_owned())
+    }
+}
+
+/// The jar's `ConfirmScreen` for deleting a bundle: the edit screen's cross
+/// button captures the bundle it was opened for, Confirm deletes exactly that
+/// bundle and Cancel returns to the edit screen keeping it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DeleteConfirm {
+    /// The (id, name) pair captured when the dialog opened.
+    target: Option<(String, String)>,
+}
+
+impl DeleteConfirm {
+    /// A closed confirmation.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the dialog is showing.
+    pub fn is_open(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// The bundle name the open dialog asks about.
+    pub fn target_name(&self) -> Option<&str> {
+        self.target.as_ref().map(|(_, name)| name.as_str())
+    }
+
+    /// Opens the dialog for the active bundle (the jar's cross button on the
+    /// edited bundle) and returns the name it asks about; `None` when no
+    /// bundle is active, leaving the dialog closed.
+    pub fn open(&mut self, manager: &Manager) -> Option<String> {
+        let bundle = manager.active()?;
+        self.target = Some((bundle.id.clone(), bundle.name.clone()));
+        Some(bundle.name.clone())
+    }
+
+    /// The jar's Cancel callback: back to the edit screen, bundle kept.
+    pub fn cancel(&mut self) {
+        self.target = None;
+    }
+
+    /// The jar's Confirm callback: delete the captured bundle and close.
+    /// A closed dialog, or a bundle already gone, is a refusal.
+    pub fn confirm(&mut self, manager: &mut Manager) -> Result<String, String> {
+        let (id, name) = self
+            .target
+            .as_ref()
+            .ok_or_else(|| "no delete to confirm".to_owned())?
+            .clone();
+        if !manager.delete(&id) {
+            return Err(format!("no bundle {name:?}"));
+        }
+        self.target = None;
+        Ok(name)
+    }
+}
+
+/// Decode the jar's bundle array: every bundle carries exactly id, name,
+/// entries and bookmark; every entry exactly key, title and icon.
+fn parse_bundles(items: &[Json]) -> Result<Vec<Bundle>, String> {
+    let mut bundles = Vec::with_capacity(items.len());
+    for item in items {
+        let fields = item.as_object().ok_or("a bundle is not an object")?;
+        if fields.len() != 4 {
+            return Err("a bundle needs id, name, entries and bookmark".to_owned());
+        }
+        let mut id = None;
+        let mut name = None;
+        let mut entries = None;
+        let mut bookmark = None;
+        for (key, value) in fields {
+            match key.as_str() {
+                "id" => id = Some(value.as_string().ok_or("id is not a string")?),
+                "name" => name = Some(value.as_string().ok_or("name is not a string")?),
+                "entries" => entries = Some(value.as_array().ok_or("entries is not an array")?),
+                "bookmark" => bookmark = Some(value.as_number().ok_or("bookmark is not a number")?),
+                other => return Err(format!("unknown bundle field {other:?}")),
+            }
+        }
+        let entries = entries.ok_or("a bundle has no entries")?;
+        let mut key_entries = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let fields = entry.as_object().ok_or("an entry is not an object")?;
+            if fields.len() != 3 {
+                return Err("an entry needs key, title and icon".to_owned());
+            }
+            let mut key = None;
+            let mut title = None;
+            let mut icon = None;
+            for (field, value) in fields {
+                match field.as_str() {
+                    "key" => key = Some(value.as_string().ok_or("key is not a string")?),
+                    "title" => title = Some(value.as_string().ok_or("title is not a string")?),
+                    "icon" => icon = Some(value.as_string().ok_or("icon is not a string")?),
+                    other => return Err(format!("unknown entry field {other:?}")),
+                }
+            }
+            key_entries.push(KeyEntry {
+                key: key.ok_or("an entry has no key")?.to_owned(),
+                title: title.ok_or("an entry has no title")?.to_owned(),
+                icon: icon.ok_or("an entry has no icon")?.to_owned(),
+            });
+        }
+        bundles.push(Bundle {
+            id: id.ok_or("a bundle has no id")?.to_owned(),
+            name: name.ok_or("a bundle has no name")?.to_owned(),
+            entries: key_entries,
+            bookmark: bookmark.ok_or("a bundle has no bookmark")? as usize,
+        });
+    }
+    Ok(bundles)
+}
+
+/// Serialise the persisted client state: the jar's bundle list, the active
+/// bundle's id and the four `KBClientConfig` options. Deterministic, so the
+/// glue writes the file only when this text differs from the last one.
+pub fn config_to_json(manager: &Manager, radial: &RadialMenu) -> String {
+    let bool_text = |value: bool| if value { "true" } else { "false" };
+    let mut out = String::from("{\"active\":");
+    match manager.active.as_deref() {
+        Some(id) => push_json_string(&mut out, id),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"bundles\":");
+    manager.push_bundles(&mut out);
+    let options = ClientOptions::from_radial(radial);
+    out.push_str(",\"options\":{\"clip_mouse_to_menu\":");
+    out.push_str(bool_text(options.clip_mouse_to_menu));
+    out.push_str(",\"ignore_invalid_key_checks\":");
+    out.push_str(bool_text(manager.ignore_invalid_key_checks));
+    out.push_str(",\"toggle_menu\":");
+    out.push_str(bool_text(options.toggle_menu));
+    out.push_str(",\"trigger_keymapping_on_release\":");
+    out.push_str(bool_text(options.trigger_keymapping_on_release));
+    out.push_str("}}");
+    out
+}
+
+/// Decode a client config written by [`config_to_json`]. The jar's
+/// bundles-only document is accepted too (its options keep their defaults),
+/// so a file the jar's codec could have written still loads. A malformed
+/// document is an error, never a half-applied state.
+pub fn config_from_json(input: &str) -> Result<(Manager, ClientOptions), String> {
+    let value = parse_json_document(input)?;
+    let root = value
+        .as_object()
+        .ok_or("the config root is not an object")?;
+    let mut bundles_value = None;
+    let mut active = None;
+    let mut options_fields = None;
+    for (key, value) in root {
+        match key.as_str() {
+            "bundles" => bundles_value = Some(value),
+            "active" => active = Some(value),
+            "options" => {
+                options_fields = Some(value.as_object().ok_or("options is not an object")?)
+            }
+            other => return Err(format!("unknown config field {other:?}")),
+        }
+    }
+    let active = match active {
+        None | Some(Json::Null) => None,
+        Some(value) => {
+            let text = value.as_string().ok_or("active is not a string or null")?;
+            Some(text.to_owned())
+        }
+    };
+    let mut options = ClientOptions::default();
+    let mut ignore_invalid_key_checks = false;
+    for (key, value) in options_fields.unwrap_or_default() {
+        let flag = value
+            .as_bool()
+            .ok_or_else(|| format!("option {key:?} is not a boolean"))?;
+        match key.as_str() {
+            "toggle_menu" => options.toggle_menu = flag,
+            "trigger_keymapping_on_release" => options.trigger_keymapping_on_release = flag,
+            "clip_mouse_to_menu" => options.clip_mouse_to_menu = flag,
+            "ignore_invalid_key_checks" => ignore_invalid_key_checks = flag,
+            other => return Err(format!("unknown option {other:?}")),
+        }
+    }
+    let bundles = match bundles_value {
+        Some(value) => parse_bundles(value.as_array().ok_or("bundles is not an array")?)?,
+        None => Vec::new(),
+    };
+    let mut manager = Manager {
+        active: None,
+        bundles,
+        ignore_invalid_key_checks,
+    };
+    // A saved active id that no bundle carries falls back to the last bundle,
+    // as the jar's load does; an empty list has none.
+    manager.active = active
+        .filter(|id| manager.bundles.iter().any(|bundle| &bundle.id == id))
+        .or_else(|| manager.bundles.last().map(|bundle| bundle.id.clone()));
+    Ok((manager, options))
+}
+
+/// Parse one whole JSON document, refusing trailing bytes.
+fn parse_json_document(input: &str) -> Result<Json, String> {
+    let mut parser = JsonParser::new(input);
+    let value = parser.value()?;
+    parser.space();
+    if parser.pos != parser.src.len() {
+        return Err("trailing bytes after the document".to_owned());
+    }
+    Ok(value)
 }
 
 /// Append a JSON string with the four escapes the codec emits.
@@ -656,11 +1069,14 @@ fn push_json_string(out: &mut String, text: &str) {
     out.push('"');
 }
 
-/// The smallest strict JSON reader that accepts only what `to_json` writes.
+/// The smallest strict JSON reader that accepts only what this module's
+/// writers (`to_json`, `config_to_json`) emit.
 #[derive(Debug)]
 enum Json {
     Str(String),
     Num(u64),
+    Bool(bool),
+    Null,
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
 }
@@ -675,6 +1091,12 @@ impl Json {
     fn as_number(&self) -> Option<u64> {
         match self {
             Self::Num(number) => Some(*number),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(flag) => Some(*flag),
             _ => None,
         }
     }
@@ -786,7 +1208,29 @@ impl<'a> JsonParser<'a> {
                     .map(Json::Num)
                     .map_err(|_| "bad number".to_owned())
             }
+            Some(b't') => {
+                self.literal("true")?;
+                Ok(Json::Bool(true))
+            }
+            Some(b'f') => {
+                self.literal("false")?;
+                Ok(Json::Bool(false))
+            }
+            Some(b'n') => {
+                self.literal("null")?;
+                Ok(Json::Null)
+            }
             _ => Err(format!("unexpected byte at {}", self.pos)),
+        }
+    }
+
+    /// Consume one fixed word (`true`/`false`/`null`).
+    fn literal(&mut self, text: &str) -> Result<(), String> {
+        if self.src[self.pos..].starts_with(text.as_bytes()) {
+            self.pos += text.len();
+            Ok(())
+        } else {
+            Err(format!("unexpected byte at {}", self.pos))
         }
     }
 
@@ -1089,6 +1533,118 @@ mod tests {
     }
 
     #[test]
+    fn the_font_size_defaults_to_the_jars_seven_tenths_and_clamps_to_its_range() {
+        // The jar's FONT_SIZE: default 0.7, defineInRange 0.1..2. The port keeps
+        // it in tenths so the integer-only config reader persists it exactly.
+        let mut menu = RadialMenu::new();
+        assert_eq!(menu.font_size_tenths, DEFAULT_FONT_SIZE_TENTHS);
+        assert!((menu.font_size() - 0.7).abs() < f32::EPSILON);
+        assert_eq!(menu.set_font_size_tenths(0), MIN_FONT_SIZE_TENTHS);
+        assert_eq!(menu.set_font_size_tenths(50), MAX_FONT_SIZE_TENTHS);
+        assert_eq!(menu.set_font_size_tenths(14), 14);
+        assert!((menu.font_size() - 1.4).abs() < f32::EPSILON);
+        assert_eq!(font_size_from_text("1.4"), Ok(14));
+        assert_eq!(font_size_from_text("9"), Ok(MAX_FONT_SIZE_TENTHS));
+        assert!(font_size_from_text("big").is_err());
+        assert!(font_size_from_text("NaN").is_err());
+    }
+
+    #[test]
+    fn each_wedges_label_is_centred_on_its_own_band() {
+        // The jar draws an entry's title at the middle of its own wedge; the
+        // port's sample band is that middle, so the label centre is the band
+        // centre and wedge 0 stays right of wedge 1 (clockwise from the top).
+        let menu = RadialMenu::new();
+        let measure = |text: &str| text.chars().count() as f32 * 6.0;
+        let gui = [1280.0, 720.0];
+        let zero = menu.label(0, 2, "A", true, gui, measure).expect("wedge 0");
+        let one = menu.label(1, 2, "A", true, gui, measure).expect("wedge 1");
+        let band_zero = RadialMenu::band(0, 2).expect("band 0");
+        let band_one = RadialMenu::band(1, 2).expect("band 1");
+        assert!((zero.centre[0] - (band_zero[0] + band_zero[2] / 2.0) * gui[0]).abs() < 0.01);
+        assert!((one.centre[0] - (band_one[0] + band_one[2] / 2.0) * gui[0]).abs() < 0.01);
+        assert!(zero.centre[0] > gui[0] / 2.0, "wedge 0 is right of centre");
+        assert!(one.centre[0] < gui[0] / 2.0, "wedge 1 is left of centre");
+        assert_eq!(zero.lines.len(), 1);
+        assert_eq!(zero.lines[0].text, "A");
+        assert!(zero.icon.is_some());
+        assert!(
+            menu.label(0, 1, "A", false, gui, measure).is_none(),
+            "no ring, no label"
+        );
+    }
+
+    #[test]
+    fn a_longer_title_wraps_into_more_lines_at_a_larger_font_size() {
+        // The wrap width is the wedge's width in font pixels divided by the
+        // scale, as the jar's getTextWidth does: a bigger font fits fewer
+        // characters per line, so the same title takes more lines.
+        let measure = |text: &str| text.chars().count() as f32 * 6.0;
+        let gui = [1280.0, 720.0];
+        let mut menu = RadialMenu::new();
+        menu.set_font_size_tenths(7);
+        let small = menu
+            .label(0, 2, "ABCDEFGHIJ", false, gui, measure)
+            .expect("small");
+        menu.set_font_size_tenths(20);
+        let large = menu
+            .label(0, 2, "ABCDEFGHIJ", false, gui, measure)
+            .expect("large");
+        assert_eq!(small.lines.len(), 1);
+        assert!(large.lines.len() > small.lines.len(), "{:?}", large.lines);
+        let width = (0.06 * gui[0] - 8.0) / 2.0;
+        for line in &large.lines {
+            assert!(
+                measure(&line.text) <= width + 0.001,
+                "{} is wider than {width}",
+                line.text
+            );
+        }
+        assert!(wrap_lines("", 40.0, measure).is_empty());
+        assert_eq!(
+            wrap_lines("a b", 6.0, measure),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_icon_sits_above_the_first_text_line() {
+        // The jar offsets the first line by 8 font pixels when an icon is
+        // drawn and puts the icon above it; the icon offset itself is not
+        // scaled (a quirk of the jar, kept).
+        let measure = |text: &str| text.chars().count() as f32 * 6.0;
+        let menu = RadialMenu::new();
+        let gui = [1280.0, 720.0];
+        let with_icon = menu.label(0, 2, "A", true, gui, measure).expect("icon");
+        let without = menu.label(0, 2, "A", false, gui, measure).expect("no icon");
+        let icon = with_icon.icon.expect("an icon position");
+        assert!(icon[1] < with_icon.centre[1] as i32);
+        assert!(with_icon.lines[0].at[1] > without.lines[0].at[1]);
+    }
+
+    #[test]
+    fn the_font_size_round_trips_through_the_client_config() {
+        let mut menu = RadialMenu::new();
+        menu.set_font_size_tenths(15);
+        let text = config_to_json(&Manager::new(), &menu);
+        assert!(text.contains("\"font_size\":15"), "{text}");
+        let (_, options) = config_from_json(&text).expect("our own config decodes");
+        let mut back = RadialMenu::new();
+        options.apply_to(&mut back);
+        assert_eq!(back.font_size_tenths, 15);
+        // The jar's bundles-only document keeps the jar's default.
+        let (_, options) = config_from_json("{\"bundles\":[]}").expect("jar document");
+        let mut back = RadialMenu::new();
+        options.apply_to(&mut back);
+        assert_eq!(back.font_size_tenths, DEFAULT_FONT_SIZE_TENTHS);
+        // A persisted value outside the jar's range clamps on apply.
+        let (_, options) = config_from_json("{\"options\":{\"font_size\":99}}").expect("clamped");
+        let mut back = RadialMenu::new();
+        options.apply_to(&mut back);
+        assert_eq!(back.font_size_tenths, MAX_FONT_SIZE_TENTHS);
+    }
+
+    #[test]
     fn toggle_menu_keeps_the_overlay_open_until_the_second_press() {
         let mut menu = RadialMenu::new();
         assert!(menu.press(2));
@@ -1235,5 +1791,471 @@ mod tests {
         keys.set_enabled(false);
         assert_eq!(takeover_dispatch(&keys, "key.jump"), None);
         assert_eq!(keys.tick_held(), 0);
+    }
+
+    #[test]
+    fn ignore_invalid_key_checks_off_refuses_an_unknown_mapping() {
+        // `KBClientConfig.ignoreInvalidKeyChecks` defaults off (strict): a
+        // mapping the pin cannot reach is refused and nothing is added.
+        let mut m = with_one();
+        let bundle_id = id(&m);
+        assert!(!m.ignore_invalid_key_checks());
+        assert!(
+            m.add_entry(&bundle_id, "not.a.mapping", "Bad", "minecraft:stone")
+                .is_err()
+        );
+        assert_eq!(m.bundles()[0].entries.len(), 0);
+    }
+
+    #[test]
+    fn ignore_invalid_key_checks_on_accepts_an_unknown_mapping() {
+        // With the option on, the unknown mapping is stored (a later trigger
+        // discovers it cannot be clicked); duplicates and empty names are
+        // still refused.
+        let mut m = with_one();
+        let bundle_id = id(&m);
+        m.set_ignore_invalid_key_checks(true);
+        assert!(m.ignore_invalid_key_checks());
+        m.add_entry(&bundle_id, "not.a.mapping", "Bad", "minecraft:stone")
+            .expect("lenient mode stores the unknown mapping");
+        assert_eq!(m.bundles()[0].entries.len(), 1);
+        assert!(
+            m.add_entry(&bundle_id, "not.a.mapping", "Again", "minecraft:dirt")
+                .is_err(),
+            "a duplicate is still refused"
+        );
+        assert!(
+            m.add_entry(&bundle_id, "", "Empty", "minecraft:dirt")
+                .is_err(),
+            "an empty mapping name is still refused"
+        );
+        assert_eq!(m.bundles()[0].entries.len(), 1);
+    }
+
+    #[test]
+    fn a_screen_add_appends_the_typed_mapping_to_the_active_bundle() {
+        // The edit-screen add route: the typed mapping lands on the active
+        // bundle as key and title, with the command route's stone icon.
+        let mut m = with_one();
+        let added = m
+            .add_entry_to_active("key.jump")
+            .expect("a reachable mapping is added from the screen");
+        assert_eq!(added, "key.jump");
+        let entry = &m.bundles()[0].entries[0];
+        assert_eq!(entry.key, "key.jump");
+        assert_eq!(entry.title, "key.jump");
+        assert_eq!(entry.icon, "minecraft:stone");
+    }
+
+    #[test]
+    fn a_screen_add_under_strict_checking_refuses_and_adds_nothing() {
+        // Strict refusal edge: an unreachable typed name is refused by the
+        // same rule as the command route and the entry count does not move.
+        let mut m = with_one();
+        let err = m
+            .add_entry_to_active("not.a.mapping")
+            .expect_err("strict mode refuses an unreachable mapping");
+        assert!(err.contains("not a mapping the pin can dispatch"), "{err}");
+        assert_eq!(m.bundles()[0].entries.len(), 0);
+        // Lenient mode stores it through the same route.
+        m.set_ignore_invalid_key_checks(true);
+        m.add_entry_to_active("not.a.mapping")
+            .expect("lenient mode stores the typed mapping");
+        assert_eq!(m.bundles()[0].entries.len(), 1);
+    }
+
+    #[test]
+    fn a_screen_add_without_an_active_bundle_is_refused() {
+        let mut m = Manager::new();
+        assert!(m.add_entry_to_active("key.jump").is_err());
+        assert!(m.bundles().is_empty());
+    }
+
+    #[test]
+    fn removing_the_bookmarked_last_entry_clamps_the_bookmark() {
+        // Screen Remove route: bookmarked sprint (index 1 of 2) is removed;
+        // the bookmark clamps to the new last index instead of dangling.
+        let mut m = with_one();
+        let bundle_id = id(&m);
+        m.add_entry(&bundle_id, "key.jump", "key.jump", "minecraft:stone")
+            .expect("first entry");
+        m.add_entry(&bundle_id, "key.sprint", "key.sprint", "minecraft:stone")
+            .expect("second entry");
+        assert!(m.bookmark(&bundle_id, 1));
+        let removed = m
+            .remove_bookmarked_from_active()
+            .expect("the bookmarked entry is removed");
+        assert_eq!(removed, "key.sprint");
+        assert_eq!(m.bundles()[0].entries.len(), 1);
+        assert_eq!(
+            m.bundles()[0].bookmark,
+            0,
+            "bookmark clamped to the last entry"
+        );
+        assert_eq!(
+            m.bookmarked(&bundle_id).map(|e| e.key.as_str()),
+            Some("key.jump")
+        );
+    }
+
+    #[test]
+    fn removing_the_only_entry_leaves_an_empty_bundle_at_bookmark_zero() {
+        let mut m = with_one();
+        m.add_entry_to_active("key.jump").expect("one entry");
+        let removed = m
+            .remove_bookmarked_from_active()
+            .expect("the only entry is removed");
+        assert_eq!(removed, "key.jump");
+        assert!(m.bundles()[0].entries.is_empty());
+        assert_eq!(m.bundles()[0].bookmark, 0);
+        // Boundary: nothing left to remove is a refusal, not a panic.
+        assert!(m.remove_bookmarked_from_active().is_err());
+        assert!(m.bundles()[0].entries.is_empty());
+    }
+
+    #[test]
+    fn moving_the_bookmarked_entry_clockwise_carries_the_bookmark_with_it() {
+        let mut m = with_one();
+        let bundle_id = id(&m);
+        m.add_entry(&bundle_id, "key.jump", "key.jump", "minecraft:stone")
+            .expect("first entry");
+        m.add_entry(&bundle_id, "key.sprint", "key.sprint", "minecraft:stone")
+            .expect("second entry");
+        // Bookmark stays on jump (index 0); moving it clockwise swaps the
+        // order and the bookmark follows to index 1 (port move_entry rule).
+        let moved = m
+            .move_bookmarked_clockwise_in_active()
+            .expect("a two-entry bundle can move its bookmarked entry");
+        assert_eq!(moved, "key.jump");
+        let bundle = &m.bundles()[0];
+        assert_eq!(bundle.entries[0].key, "key.sprint");
+        assert_eq!(bundle.entries[1].key, "key.jump");
+        assert_eq!(bundle.bookmark, 1);
+        // A single-entry bundle cannot move: refused, order unchanged.
+        let mut single = with_one();
+        single.add_entry_to_active("key.jump").expect("one entry");
+        assert!(single.move_bookmarked_clockwise_in_active().is_err());
+        assert_eq!(single.bundles()[0].entries[0].key, "key.jump");
+        assert_eq!(single.bundles()[0].bookmark, 0);
+    }
+
+    #[test]
+    fn a_shift_modifier_moves_the_bookmarked_entry_counter_clockwise() {
+        // GLFW modifier bit 1 is shift (pin surface doc): shift+Move is the
+        // upstream counter-clockwise swap; no modifiers stay clockwise.
+        assert_eq!(direction_for_modifiers(0), Direction::Clockwise);
+        assert_eq!(direction_for_modifiers(1), Direction::CounterClockwise);
+        assert_eq!(direction_for_modifiers(3), Direction::CounterClockwise);
+        assert_eq!(direction_for_modifiers(2), Direction::Clockwise);
+
+        let mut m = with_one();
+        m.add_entry_to_active("key.jump").expect("first entry");
+        m.add_entry_to_active("key.sprint").expect("second entry");
+        m.add_entry_to_active("key.attack").expect("third entry");
+        // Bookmark on jump (index 0); counter-clockwise wraps it to the last
+        // index and the bookmark follows.
+        let moved = m
+            .move_bookmarked_in_active(Direction::CounterClockwise)
+            .expect("a three-entry bundle moves counter-clockwise");
+        assert_eq!(moved, "key.jump");
+        let bundle = &m.bundles()[0];
+        assert_eq!(bundle.entries[0].key, "key.attack");
+        assert_eq!(bundle.entries[1].key, "key.sprint");
+        assert_eq!(bundle.entries[2].key, "key.jump");
+        assert_eq!(bundle.bookmark, 2);
+        // Clockwise from there wraps 2 -> 0 (the plain-Move differential).
+        m.move_bookmarked_in_active(Direction::Clockwise)
+            .expect("clockwise wraps forward");
+        assert_eq!(m.bundles()[0].bookmark, 0);
+        assert_eq!(m.bundles()[0].entries[0].key, "key.jump");
+    }
+
+    #[test]
+    fn setting_a_title_replaces_only_the_bookmarked_title() {
+        // EditKeyScreen rule: the mapping key is immutable, only the title
+        // changes; the route returns the entry's key for the notice.
+        let mut m = with_one();
+        m.add_entry_to_active("key.jump").expect("one entry");
+        m.add_entry_to_active("key.sprint").expect("second entry");
+        let titled = m
+            .set_bookmarked_title_in_active("Leap")
+            .expect("the bookmarked entry takes the title");
+        assert_eq!(titled, "key.jump");
+        let bundle = &m.bundles()[0];
+        assert_eq!(bundle.entries.len(), 2);
+        assert_eq!(
+            bundle.entries[0].key, "key.jump",
+            "the mapping is immutable"
+        );
+        assert_eq!(bundle.entries[0].title, "Leap");
+        assert_eq!(
+            bundle.entries[1].title, "key.sprint",
+            "other entries untouched"
+        );
+    }
+
+    #[test]
+    fn setting_an_empty_title_is_refused_and_changes_nothing() {
+        let mut m = with_one();
+        m.add_entry_to_active("key.jump").expect("one entry");
+        assert!(m.set_bookmarked_title_in_active("").is_err());
+        assert!(m.set_bookmarked_title_in_active("   ").is_err());
+        assert_eq!(m.bundles()[0].entries[0].title, "key.jump");
+        // No active bundle / no bookmarked entry is a refusal, not a panic.
+        let mut empty = Manager::new();
+        assert!(empty.set_bookmarked_title_in_active("Leap").is_err());
+        let mut bare = with_one();
+        assert!(bare.set_bookmarked_title_in_active("Leap").is_err());
+    }
+
+    #[test]
+    fn clip_mouse_to_menu_is_an_in_memory_option_defaulting_off() {
+        // `KBClientConfig.clipMouseToMenu`: the option itself is in-memory
+        // state; the physical cursor clamp it names has no SDK surface.
+        let mut menu = RadialMenu::new();
+        assert!(!menu.clip_mouse_to_menu);
+        menu.clip_mouse_to_menu = true;
+        assert!(menu.clip_mouse_to_menu);
+    }
+
+    #[test]
+    fn setting_the_bookmarked_icon_replaces_only_that_icon() {
+        // EditKeyScreen icon rule: the mapping key and the title are
+        // immutable, only the bookmarked entry's icon changes; the route
+        // returns the entry's key for the notice.
+        let mut m = with_one();
+        m.add_entry_to_active("key.jump").expect("one entry");
+        m.add_entry_to_active("key.sprint").expect("second entry");
+        let iconed = m
+            .set_bookmarked_icon_in_active(Some("minecraft:diamond"))
+            .expect("the bookmarked entry takes the icon");
+        assert_eq!(iconed, "key.jump");
+        let bundle = &m.bundles()[0];
+        assert_eq!(bundle.entries.len(), 2);
+        assert_eq!(bundle.entries[0].key, "key.jump");
+        assert_eq!(bundle.entries[0].title, "key.jump");
+        assert_eq!(bundle.entries[0].icon, "minecraft:diamond");
+        assert_eq!(
+            bundle.entries[1].icon, "minecraft:stone",
+            "other entries keep their icon"
+        );
+    }
+
+    #[test]
+    fn an_unresolved_or_air_icon_clears_the_bookmarked_icon() {
+        // Upstream parses the typed text as an item and falls back to AIR:
+        // an unknown id or air itself stores no icon (the empty id).
+        let mut m = with_one();
+        m.add_entry_to_active("key.jump").expect("one entry");
+        let cleared = m
+            .set_bookmarked_icon_in_active(None)
+            .expect("an unresolved id clears the icon");
+        assert_eq!(cleared, "key.jump");
+        assert_eq!(m.bundles()[0].entries[0].icon, "");
+        m.set_bookmarked_icon_in_active(Some("minecraft:diamond"))
+            .expect("a resolved id is stored");
+        m.set_bookmarked_icon_in_active(Some("minecraft:air"))
+            .expect("air clears the icon");
+        assert_eq!(m.bundles()[0].entries[0].icon, "");
+        // No active bundle / no bookmarked entry is a refusal, not a panic.
+        let mut empty = Manager::new();
+        assert!(
+            empty
+                .set_bookmarked_icon_in_active(Some("minecraft:stone"))
+                .is_err()
+        );
+        let mut bare = with_one();
+        assert!(
+            bare.set_bookmarked_icon_in_active(Some("minecraft:stone"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_client_config_round_trips_bundles_active_and_options() {
+        let mut m = with_one();
+        let first = id(&m);
+        m.add_entry(&first, "key.jump", "Jump", "minecraft:stone")
+            .expect("entry");
+        m.add("Mine").expect("second bundle");
+        m.set_ignore_invalid_key_checks(true);
+        assert!(m.select("Mine"));
+        let mut radial = RadialMenu::new();
+        radial.toggle = true;
+        radial.trigger_on_release = true;
+        radial.clip_mouse_to_menu = true;
+
+        let text = config_to_json(&m, &radial);
+        let (back, options) = config_from_json(&text).expect("our own config decodes");
+
+        assert_eq!(back.bundles(), m.bundles());
+        assert_eq!(
+            back.active().map(|bundle| bundle.name.as_str()),
+            Some("Mine"),
+            "the active bundle is restored by id, not by position"
+        );
+        assert!(back.ignore_invalid_key_checks());
+        assert_eq!(
+            options,
+            ClientOptions {
+                toggle_menu: true,
+                trigger_keymapping_on_release: true,
+                clip_mouse_to_menu: true,
+                ..ClientOptions::default()
+            }
+        );
+    }
+
+    #[test]
+    fn the_jars_bundle_document_is_a_config_with_the_option_defaults() {
+        // The jar persists only the bundle list; its options are a separate
+        // config with their own defaults. The port's config reader accepts
+        // that document unchanged.
+        let m = with_one();
+        let (back, options) =
+            config_from_json(&m.to_json()).expect("the jar's codec is a valid config");
+        assert_eq!(back.bundles(), m.bundles());
+        assert_eq!(
+            back.active().map(|bundle| bundle.name.as_str()),
+            Some("Build")
+        );
+        assert!(!back.ignore_invalid_key_checks());
+        assert_eq!(options, ClientOptions::default());
+        // An active id that no bundle carries falls back to the last bundle,
+        // as the jar's load does.
+        let (empty, _) = config_from_json("{\"active\":\"gone\",\"bundles\":[]}")
+            .expect("an empty document with a stale active id decodes");
+        assert!(empty.active().is_none());
+    }
+
+    #[test]
+    fn the_key_picker_offers_exactly_the_nine_reachable_mappings() {
+        // The jar's overlay lists every loaded `KeyMapping`; this pin answers
+        // nine through `ClientHost::mapping`, so the overlay offers exactly the
+        // same catalogue the trigger can dispatch (the recorded deviation).
+        let offered = picker_mappings();
+        assert_eq!(offered.len(), 9);
+        assert_eq!(offered, VANILLA_MAPPINGS.as_slice());
+        assert!(offered.contains(&"key.jump"));
+        assert!(!offered.contains(&"not.a.mapping"));
+    }
+
+    #[test]
+    fn the_key_picker_resolves_only_an_offered_mapping() {
+        // Choosing one of the offered mappings resolves to it; anything else
+        // (an id the pin cannot answer) is refused, so the overlay can never
+        // fill the mapping field with a key the trigger cannot click.
+        assert_eq!(pick_mapping("key.jump").expect("offered"), "key.jump");
+        assert_eq!(pick_mapping("key.sprint").expect("offered"), "key.sprint");
+        let err = pick_mapping("not.a.mapping").expect_err("unoffered is refused");
+        assert!(err.contains("not a mapping the pin can dispatch"), "{err}");
+    }
+
+    #[test]
+    fn the_edit_box_commits_a_bundle_and_closes() {
+        // The jar's EditBoxScreen is a one-field dialog whose callback adds the
+        // typed name; a successful commit stores the trimmed name and closes.
+        let mut editor = NameEditor::new();
+        let mut m = Manager::new();
+        editor.open();
+        assert!(editor.is_open());
+        let name = editor
+            .commit(&mut m, "  Fresh  ")
+            .expect("a fresh name is accepted");
+        assert_eq!(name, "Fresh");
+        assert_eq!(m.bundles().len(), 1);
+        assert_eq!(m.bundles()[0].name, "Fresh");
+        assert!(!editor.is_open(), "a successful commit closes the dialog");
+    }
+
+    #[test]
+    fn a_refused_edit_box_name_keeps_it_open_and_the_manager_unchanged() {
+        let mut editor = NameEditor::new();
+        let mut m = Manager::new();
+        m.add("Build").expect("the first bundle is accepted");
+        editor.open();
+        let err = editor
+            .commit(&mut m, "   ")
+            .expect_err("an empty name is refused");
+        assert!(err.contains("cannot be empty"), "{err}");
+        let err = editor
+            .commit(&mut m, "Build")
+            .expect_err("a duplicate is refused");
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(m.bundles().len(), 1, "a refusal adds nothing");
+        assert!(editor.is_open(), "a refusal keeps the dialog editable");
+    }
+
+    #[test]
+    fn a_closed_edit_box_commits_nothing() {
+        let mut editor = NameEditor::new();
+        let mut m = Manager::new();
+        assert!(editor.commit(&mut m, "Fresh").is_err());
+        assert!(m.bundles().is_empty());
+    }
+
+    #[test]
+    fn the_delete_confirmation_names_the_active_bundle_and_cancel_keeps_it() {
+        // The jar's cross button opens a ConfirmScreen for the edited bundle;
+        // Cancel returns to the edit screen with the bundle kept.
+        let mut m = with_one();
+        m.add("Mine").expect("second bundle");
+        assert!(m.select("Mine"));
+        let mut dialog = DeleteConfirm::new();
+        assert!(!dialog.is_open());
+        assert_eq!(dialog.target_name(), None);
+        let named = dialog.open(&m).expect("a bundle is active");
+        assert_eq!(named, "Mine");
+        assert!(dialog.is_open());
+        assert_eq!(dialog.target_name(), Some("Mine"));
+        dialog.cancel();
+        assert!(!dialog.is_open(), "cancel closes the confirmation");
+        assert_eq!(m.bundles().len(), 2, "cancel keeps the bundle");
+        // No active bundle: nothing to ask about, the dialog stays closed.
+        let empty = Manager::new();
+        assert_eq!(dialog.open(&empty), None);
+        assert!(!dialog.is_open());
+    }
+
+    #[test]
+    fn confirming_deletes_the_bundle_the_dialog_named_once() {
+        // The callback captures the bundle the screen was editing: deleting
+        // follows what the dialog showed, not whichever bundle is active later.
+        let mut m = with_one();
+        m.add("Mine").expect("second bundle");
+        assert!(m.select("Mine"));
+        let mut dialog = DeleteConfirm::new();
+        dialog.open(&m).expect("a bundle is active");
+        assert!(m.select("Build"), "the selection moves behind the dialog");
+        let deleted = dialog
+            .confirm(&mut m)
+            .expect("the captured bundle is deleted");
+        assert_eq!(deleted, "Mine");
+        assert_eq!(m.bundles().len(), 1);
+        assert_eq!(m.bundles()[0].name, "Build", "the other bundle stays");
+        assert!(!dialog.is_open(), "confirm closes the confirmation");
+        assert!(
+            dialog.confirm(&mut m).is_err(),
+            "a spent confirmation deletes nothing"
+        );
+        assert_eq!(m.bundles().len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_config_is_refused_without_panicking() {
+        assert!(config_from_json("{").is_err());
+        assert!(config_from_json("[]").is_err());
+        assert!(
+            config_from_json("{\"bundles\":[],\"options\":{\"toggle_menu\":\"yes\"}}").is_err(),
+            "an option must be a boolean"
+        );
+        assert!(
+            config_from_json("{\"bundles\":[],\"nope\":1}").is_err(),
+            "an unknown root field is a typo, not a silent drop"
+        );
+        assert!(
+            config_from_json("{\"bundles\":[],\"options\":{\"nope\":true}}").is_err(),
+            "an unknown option is refused"
+        );
     }
 }
