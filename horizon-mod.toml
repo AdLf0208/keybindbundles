@@ -1,7 +1,7 @@
 id = "keybindbundles"
 name = "KeyBind Bundles"
-version = "0.1.2"
-description = """Bundle keybinds into a radial menu: register the mod's two controls keys, create and edit bundles, paint a radial overlay whose bookmarked wedge is highlighted, and dispatch the chosen mapping when a bundle is triggered."""
+version = "0.1.21"
+description = """Bundle keybinds into a radial menu: register the mod's two controls keys, create and edit bundles, persist them with the four client options in the mod's client config, paint a radial overlay in the jar's segment palette (alternating blue/teal, indigo for an odd ring's last wedge, red for the bookmarked wedge), press and hold the wedge picked by a left click until its release, close a toggled ring after that release, and dispatch the chosen mapping when a bundle is triggered; a bundle whose bookmark is cleared (the jar's -1) opens the ring even with one entry."""
 authors = ["Matyrobbrt (original mod), AdLf0208 (Rust port)"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

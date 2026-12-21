@@ -13,22 +13,33 @@ pub mod runtime;
 
 use std::sync::{Mutex, MutexGuard};
 
+use mod_api::client::hud_layout::{GuiDraw, PoseOp};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
+use mod_api::item::item_stack::ItemStack;
 use mod_api::{
-    self, ClientHost, ClientTickPostEvent, CommandEvent, Flow, GuiLayer, GuiLayerDrawEvent,
-    GuiLayerPlacement, Hooks, KeyMappingPreEvent, KeyRegistration, RegisterGuiLayersEvent,
-    Registrar, RegistrationContext, ScreenCharTypedPreEvent, ScreenClosingEvent,
-    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
-    ScreenMouseDraggedPreEvent, ScreenRenderPostEvent, Text,
+    self, ClientHost, ClientTickPostEvent, CommandEvent, Compound, Config, ConfigKind,
+    ConfigLoadingEvent, ConfigPath, ConfigReloadingEvent, Flow, GuiLayer, GuiLayerDrawEvent,
+    GuiLayerPlacement, Hooks, HostSide, KeyMappingPreEvent, KeyRegistration, MouseButtonPreEvent,
+    RegisterConfigsEvent, RegisterGuiLayersEvent, Registrar, RegistrationContext,
+    ScreenCharTypedPreEvent, ScreenClosingEvent, ScreenKeyPressedPreEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ScreenMouseDraggedPreEvent, ScreenRenderPostEvent, Tag, Text,
 };
-use runtime::{MOD_ID, Manager, PriorityKeys, RadialMenu};
+use runtime::{DeleteConfirm, Hover, MOD_ID, Manager, NameEditor, PriorityKeys, RadialMenu};
 
 /// The HUD layer the radial ring is painted on, above everything else.
 const RADIAL_LAYER_ID: &str = "keybindbundles:radial";
-/// The bookmarked wedge's band: bright green, absent from the test scene.
-const RADIAL_HIGHLIGHT: u32 = 0xFF_00_FF_00;
-/// Every other wedge's band: dim blue.
-const RADIAL_WEDGE: u32 = 0xFF_10_20_60;
+/// The wedge label's colour: the jar's `0xCCFFFFFF` (white, mostly opaque).
+const RADIAL_LABEL_COLOUR: u32 = 0xCC_FF_FF_FF;
+/// The item icon's side in GUI pixels (one slot).
+const RADIAL_ICON_SIZE: f32 = 16.0;
+
+/// Pack the jar's float RGB and `drawTorus` alpha into the draw context's ARGB.
+fn wedge_fill(rgb: [f32; 3], alpha: f32) -> u32 {
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (alpha << 24) | (channel(rgb[0]) << 16) | (channel(rgb[1]) << 8) | channel(rgb[2])
+}
 
 /// GUI constants, all in GUI pixels.
 const PANEL_WIDTH: f32 = 360.0;
@@ -46,13 +57,106 @@ const MUTED_COLOUR: u32 = 0xFF_B0_B0_B0;
 const ACTIVE_COLOUR: u32 = 0xFF_7F_FF_7F;
 const EMPTY_COLOUR: u32 = 0xFF_FF_AA_55;
 
-/// The screen while it is open.
+/// The screen while it is open: a bundle-name field and button, a
+/// mapping-name field and its Add-entry button, and Select/Delete.
 struct Screen {
     widgets: Widgets,
     name: WidgetId,
     add: WidgetId,
+    mapping: WidgetId,
+    add_entry: WidgetId,
+    remove_entry: WidgetId,
+    move_entry: WidgetId,
+    entry_title: WidgetId,
+    set_title: WidgetId,
+    entry_icon: WidgetId,
+    set_icon: WidgetId,
+    pick: WidgetId,
     next: WidgetId,
     delete: WidgetId,
+    /// The button that opens the jar's one-field `EditBoxScreen` dialog.
+    new_bundle: WidgetId,
+    /// The key-selection overlay, a second view of this same mod screen.
+    picker: KeyPicker,
+    /// The bundle-name dialog, a third view of this same mod screen.
+    edit_box: NameEditorView,
+    /// The jar's `ConfirmScreen` for deleting a bundle, a fourth view.
+    delete_confirm: DeleteConfirmView,
+}
+
+/// The jar's `ConfirmScreen` view for deleting a bundle: a message naming the
+/// bundle plus Confirm and Cancel over the dialog's pure state, with its own
+/// widget set so the edit screen behind it can never take the input.
+struct DeleteConfirmView {
+    state: DeleteConfirm,
+    widgets: Widgets,
+    confirm: WidgetId,
+    cancel: WidgetId,
+}
+
+/// The jar's `EditBoxScreen` view: one text field and a Commit button over the
+/// dialog's pure state, with its own widget set so a hidden edit-screen widget
+/// can never take the input.
+struct NameEditorView {
+    state: NameEditor,
+    widgets: Widgets,
+    field: WidgetId,
+    commit: WidgetId,
+}
+
+/// The edit screen's key-selection overlay (the jar's
+/// `KeybindSelectionOverlay` / `KeyBindListModification`): one button per
+/// mapping the pin can dispatch, plus Back. Choosing one fills the edit
+/// screen's mapping field; it is a view of the same mod screen, not a new one.
+struct KeyPicker {
+    /// Whether the overlay is showing instead of the edit widgets.
+    open: bool,
+    widgets: Widgets,
+    /// The offered mappings and their buttons, in catalogue order.
+    mappings: Vec<(&'static str, WidgetId)>,
+    back: WidgetId,
+}
+
+impl Screen {
+    /// The widgets of the view showing now: the key-selection overlay while it
+    /// is open, otherwise the edit screen. Input routes through this so a click
+    /// or keystroke can never reach a widget that is not drawn.
+    fn active_widgets(&mut self) -> &mut Widgets {
+        if self.edit_box.state.is_open() {
+            &mut self.edit_box.widgets
+        } else if self.delete_confirm.state.is_open() {
+            &mut self.delete_confirm.widgets
+        } else if self.picker.open {
+            &mut self.picker.widgets
+        } else {
+            &mut self.widgets
+        }
+    }
+
+    /// The edit screen's text field a widget id names, if any.
+    fn field_of(&self, widget: WidgetId) -> Option<runtime::EditField> {
+        if widget == self.name {
+            Some(runtime::EditField::Name)
+        } else if widget == self.mapping {
+            Some(runtime::EditField::Mapping)
+        } else if widget == self.entry_title {
+            Some(runtime::EditField::Title)
+        } else if widget == self.entry_icon {
+            Some(runtime::EditField::Icon)
+        } else {
+            None
+        }
+    }
+
+    /// The widget id of one of the edit screen's four text fields.
+    fn widget_of(&self, field: runtime::EditField) -> WidgetId {
+        match field {
+            runtime::EditField::Name => self.name,
+            runtime::EditField::Mapping => self.mapping,
+            runtime::EditField::Title => self.entry_title,
+            runtime::EditField::Icon => self.entry_icon,
+        }
+    }
 }
 
 /// Session state. `Hooks` takes `&self`, so the manager lives behind a mutex;
@@ -70,11 +174,25 @@ struct State {
     notice: Option<String>,
     /// The radial overlay's pure state (hold-to-open by default).
     radial: RadialMenu,
+    /// The jar's `hoverGrows` animation for the ring's wedges.
+    hover: Hover,
+    /// The wedge the cursor last read during a ring draw, for the parsed
+    /// status readout and the painted colours.
+    hovered: Option<usize>,
+    /// The GUI size in GUI pixels at the last radial layer draw, for the band
+    /// geometry's parsed readout.
+    gui_size: [u32; 2],
     /// `KeyMappingUtil`'s held mappings while the bundle key is down.
     priority: PriorityKeys,
     /// Whether the trigger mapping was down at the last client tick, for the
     /// press/release edge the takeover follows.
     trigger_down: bool,
+    /// The GLFW modifier bits of the last screen press, for the parsed
+    /// readout (shift+Move counter-clockwise readback).
+    last_modifiers: u32,
+    /// The client config text last loaded or written, so a tick writes only a
+    /// real change (the pin reloads a changed file once a second).
+    saved_config: String,
 }
 
 #[derive(Default)]
@@ -97,9 +215,77 @@ impl Mod {
         let _ = host.chat_line(Text::literal(line.into()));
     }
 
+    /// The client config's text for the current state, deterministic so the
+    /// tick can compare it with what was last saved.
+    fn config_text(&self) -> String {
+        let state = self.state();
+        runtime::config_to_json(&state.manager, &state.radial)
+    }
+
+    /// Loads our registered client config (every mod hears every config, so
+    /// only our id is applied) and keeps the last on-disk text. A malformed
+    /// document keeps the running state and is noticed instead of
+    /// half-applied; our own writes echo back through the reload poll and are
+    /// skipped, as is an empty file (normalised to the defaults it means).
+    fn apply_config(&self, mod_id: &str, text: &str) {
+        if mod_id != MOD_ID {
+            return;
+        }
+        let text = if text.trim().is_empty() {
+            runtime::config_to_json(&Manager::new(), &RadialMenu::new())
+        } else {
+            text.to_owned()
+        };
+        {
+            let state = self.state();
+            if text == state.saved_config {
+                return;
+            }
+        }
+        match runtime::config_from_json(&text) {
+            Ok((manager, options)) => {
+                let mut state = self.state();
+                state.manager = manager;
+                options.apply_to(&mut state.radial);
+                let normalized = runtime::config_to_json(&state.manager, &state.radial);
+                state.saved_config = normalized;
+            }
+            Err(err) => {
+                self.state().notice = Some(format!("config refused: {err}"));
+            }
+        }
+    }
+
+    /// Writes the client config when the state's text differs from the last
+    /// saved one. The write goes through the pin's checked per-mod file
+    /// service; a refusal is noticed, and the text is retried on the next tick
+    /// because the saved text only moves on success.
+    fn persist(&self, host: &dyn ClientHost) {
+        let text = self.config_text();
+        {
+            let state = self.state();
+            if text == state.saved_config {
+                return;
+            }
+        }
+        let outcome = match ConfigPath::new(runtime::CONFIG_FILE) {
+            Ok(path) => host
+                .config_files()
+                .write(&path, text.as_bytes())
+                .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        let mut state = self.state();
+        match outcome {
+            Ok(()) => state.saved_config = text,
+            Err(err) => state.notice = Some(format!("config not saved: {err}")),
+        }
+    }
+
     /// The trigger is the jar's `RadialKeyMapping`: a bundle with a choice opens
-    /// the radial overlay (the highlighted wedge is the bookmark); a bundle with
-    /// one entry fires the bookmarked mapping through `click_mapping` as before.
+    /// the radial overlay (the highlighted wedge is the bookmark); a single
+    /// entry with a bookmark fires it through `click_mapping`, and a bundle
+    /// whose bookmark is cleared opens the ring even with one entry.
     fn trigger(&self, host: &mut dyn ClientHost) {
         let (opened, wedge, target, armed) = {
             let mut state = self.state();
@@ -107,7 +293,8 @@ impl Mod {
                 .manager
                 .active()
                 .map_or(0, |bundle| bundle.entries.len());
-            let opened = state.radial.press(entries);
+            let bookmark = state.manager.active().and_then(|bundle| bundle.bookmark);
+            let opened = state.radial.press(entries, bookmark);
             let wedge = state
                 .manager
                 .active()
@@ -115,16 +302,12 @@ impl Mod {
             let target = state
                 .manager
                 .active()
-                .and_then(|bundle| bundle.entries.get(bundle.bookmark))
+                .and_then(|bundle| bundle.entries.get(bundle.bookmark?))
                 .map(|entry| entry.key.clone());
             let armed = opened
                 .then_some(target.as_deref())
                 .flatten()
                 .and_then(|key| state.radial.arm(key));
-            if !opened {
-                state.triggers += 1;
-                state.dispatched = target.clone();
-            }
             (opened, wedge, target, armed)
         };
         if opened {
@@ -142,8 +325,21 @@ impl Mod {
         }
         match target {
             Some(key) => match host.click_mapping(&key) {
-                Ok(()) => Self::say(host, format!("keybindbundles: dispatched {key}")),
-                Err(err) => Self::say(host, format!("keybindbundles: dispatch refused {err:?}")),
+                Ok(()) => {
+                    // Only a click the game accepted counts as a dispatch: an
+                    // unreachable mapping (stored under
+                    // `ignoreInvalidKeyChecks`) must not read back as fired.
+                    let mut state = self.state();
+                    state.dispatched = Some(key.clone());
+                    state.triggers += 1;
+                    Self::say(host, format!("keybindbundles: dispatched {key}"))
+                }
+                Err(err) => {
+                    let mut state = self.state();
+                    state.dispatched = None;
+                    state.notice = Some(format!("could not dispatch {key}"));
+                    Self::say(host, format!("keybindbundles: dispatch refused {err:?}"))
+                }
             },
             None => Self::say(host, "keybindbundles: no bundle selected"),
         }
@@ -160,15 +356,82 @@ impl Mod {
         let mut widgets = Widgets::new();
         let name = widgets.add_text_field(TextField::new([0.0; 4], 32));
         let add = widgets.add_button(Button::new([0.0; 4], Text::literal("Add key bundle")));
+        let mapping = widgets.add_text_field(TextField::new([0.0; 4], 64));
+        let add_entry = widgets.add_button(Button::new([0.0; 4], Text::literal("Add entry")));
+        let remove_entry = widgets.add_button(Button::new([0.0; 4], Text::literal("Remove entry")));
+        let move_entry = widgets.add_button(Button::new([0.0; 4], Text::literal("Move entry")));
+        let entry_title = widgets.add_text_field(TextField::new([0.0; 4], 64));
+        // The title field starts empty (upstream initialises it from the
+        // entry title; ctl typing has no replace mode on this route, measured
+        // 2026-12-15: `--replace` typed literally), so typing sets it whole.
+        let set_title = widgets.add_button(Button::new([0.0; 4], Text::literal("Set title")));
+        let entry_icon = widgets.add_text_field(TextField::new([0.0; 4], 64));
+        // The icon field is the jar's `AutoCompleteEditBox<ItemStack>` reduced to
+        // a typed item id: the pin has no autocomplete/search-tree widget
+        // (grep 0 in the SDK), the same deviation as the typed mapping field.
+        let set_icon = widgets.add_button(Button::new([0.0; 4], Text::literal("Set icon")));
+        let pick = widgets.add_button(Button::new([0.0; 4], Text::literal("Pick key")));
         let next = widgets.add_button(Button::new([0.0; 4], Text::literal("Select")));
         let delete = widgets.add_button(Button::new([0.0; 4], Text::literal("Delete")));
+        let new_bundle = widgets.add_button(Button::new([0.0; 4], Text::literal("New bundle")));
         widgets.set_focus(host, Some(name));
+        // The overlay offers exactly the mappings the pin can answer; the jar
+        // lists every loaded `KeyMapping` (the recorded deviation).
+        let mut picker_widgets = Widgets::new();
+        let mappings = runtime::picker_mappings()
+            .iter()
+            .map(|mapping| {
+                (
+                    *mapping,
+                    picker_widgets.add_button(Button::new([0.0; 4], Text::literal(*mapping))),
+                )
+            })
+            .collect();
+        let back = picker_widgets.add_button(Button::new([0.0; 4], Text::literal("Back")));
+        // The jar's EditBoxScreen owns one text box and one Done button; the
+        // view has its own widget set so the edit screen behind it is inert.
+        let mut edit_widgets = Widgets::new();
+        let edit_field = edit_widgets.add_text_field(TextField::new([0.0; 4], 32));
+        let edit_commit = edit_widgets.add_button(Button::new([0.0; 4], Text::literal("Commit")));
+        // The jar's ConfirmScreen owns exactly two buttons; the view has its
+        // own widget set so the edit screen behind it is inert.
+        let mut confirm_widgets = Widgets::new();
+        let confirm = confirm_widgets.add_button(Button::new([0.0; 4], Text::literal("Confirm")));
+        let cancel = confirm_widgets.add_button(Button::new([0.0; 4], Text::literal("Cancel")));
         state.screen = Some(Screen {
             widgets,
             name,
             add,
+            mapping,
+            add_entry,
+            remove_entry,
+            move_entry,
+            entry_title,
+            set_title,
+            entry_icon,
+            set_icon,
+            pick,
             next,
             delete,
+            new_bundle,
+            picker: KeyPicker {
+                open: false,
+                widgets: picker_widgets,
+                mappings,
+                back,
+            },
+            edit_box: NameEditorView {
+                state: NameEditor::new(),
+                widgets: edit_widgets,
+                field: edit_field,
+                commit: edit_commit,
+            },
+            delete_confirm: DeleteConfirmView {
+                state: DeleteConfirm::new(),
+                widgets: confirm_widgets,
+                confirm,
+                cancel,
+            },
         });
     }
 
@@ -200,11 +463,355 @@ impl Mod {
         self.state().notice = Some(notice);
     }
 
-    /// A widget press: the three buttons act on the manager.
-    fn press(&self, outcome: Outcome) {
-        let Outcome::Pressed(pressed) = outcome else {
-            return;
+    /// The mapping field's Add-entry button: append the typed mapping to the
+    /// active bundle through the manager's screen route. Success clears the
+    /// field and notices `added <mapping>`; a strict refusal adds nothing and
+    /// notices the refusal itself.
+    fn add_entry_from_field(&self) {
+        let mapping = {
+            let state = self.state();
+            let Some(screen) = state.screen.as_ref() else {
+                return;
+            };
+            screen
+                .widgets
+                .text_field(screen.mapping)
+                .map(|field| field.value().to_owned())
+                .unwrap_or_default()
         };
+        let result = self.state().manager.add_entry_to_active(&mapping);
+        let notice = match result {
+            Ok(added) => {
+                let mut state = self.state();
+                if let Some(screen) = state.screen.as_mut()
+                    && let Some(field) = screen.widgets.text_field_mut(screen.mapping)
+                {
+                    field.set_value("");
+                }
+                format!("added {added}")
+            }
+            Err(err) => err,
+        };
+        self.state().notice = Some(notice);
+    }
+
+    /// The title field's Set-title button: replace the bookmarked entry's
+    /// title (its mapping key never changes). Success notices
+    /// `titled <key>`; a refusal notices the manager error.
+    fn set_title_from_field(&self) {
+        let title = {
+            let state = self.state();
+            let Some(screen) = state.screen.as_ref() else {
+                return;
+            };
+            screen
+                .widgets
+                .text_field(screen.entry_title)
+                .map(|field| field.value().to_owned())
+                .unwrap_or_default()
+        };
+        let notice = match self.state().manager.set_bookmarked_title_in_active(&title) {
+            Ok(key) => format!("titled {key}"),
+            Err(err) => err,
+        };
+        self.state().notice = Some(notice);
+    }
+
+    /// Resolve a typed item id the way the jar's `BuiltInRegistries.ITEM.get`
+    /// does, with the pin's stamped item codec read (`ItemStack::from_nbt`
+    /// refuses air and an id this world does not have). `air` is kept as a
+    /// name so the caller can tell "air" from "not an item".
+    fn resolve_icon_item(host: &dyn ClientHost, typed: &str) -> Option<String> {
+        if typed == "air" || typed == "minecraft:air" {
+            return Some("minecraft:air".to_owned());
+        }
+        let mut saved = Compound::new();
+        saved.insert("id".into(), Tag::String(typed.into()));
+        let stack = ItemStack::from_nbt(host, &saved)?;
+        Some(stack.item().id(host))
+    }
+
+    /// An entry's icon as the stack the radial draws: the canonical item id
+    /// resolved by the pin's item codec, or nothing for an empty or air icon
+    /// (the jar's `ItemStack.EMPTY`).
+    fn icon_stack(host: &dyn ClientHost, icon: &str) -> Option<ItemStack> {
+        if icon.is_empty() {
+            return None;
+        }
+        let id = Self::resolve_icon_item(host, icon)?;
+        if id == "minecraft:air" {
+            return None;
+        }
+        let mut saved = Compound::new();
+        saved.insert("id".into(), Tag::String(id.as_str().into()));
+        ItemStack::from_nbt(host, &saved)
+    }
+
+    /// The icon field's Set-icon button: replace the bookmarked entry's icon
+    /// from the typed item id (upstream `EditKeyScreen`'s icon box). An id the
+    /// item registry does not know clears the icon, the jar's parse-or-AIR
+    /// fallback. A resolved id notices `iconed <key>`, a cleared one names the
+    /// typed id, and a manager refusal notices its error.
+    fn set_icon_from_field(&self, host: &dyn ClientHost) {
+        let typed = {
+            let state = self.state();
+            let Some(screen) = state.screen.as_ref() else {
+                return;
+            };
+            screen
+                .widgets
+                .text_field(screen.entry_icon)
+                .map(|field| field.value().trim().to_owned())
+                .unwrap_or_default()
+        };
+        let resolved = Self::resolve_icon_item(host, &typed);
+        let iconed = self
+            .state()
+            .manager
+            .set_bookmarked_icon_in_active(resolved.as_deref());
+        let notice = match iconed {
+            Ok(key) => {
+                let mut state = self.state();
+                if let Some(screen) = state.screen.as_mut()
+                    && let Some(field) = screen.widgets.text_field_mut(screen.entry_icon)
+                {
+                    field.set_value("");
+                }
+                match resolved.as_deref() {
+                    Some("minecraft:air") => format!("cleared {key} icon: air"),
+                    Some(_) => format!("iconed {key}"),
+                    None => format!("cleared {key} icon: {typed:?} is not an item"),
+                }
+            }
+            Err(err) => err,
+        };
+        self.state().notice = Some(notice);
+    }
+
+    /// A widget input: a button press acts on the manager, and Enter in a text
+    /// field runs that field's action (the jar's `EnterEditBox`).
+    fn press(&self, host: &dyn ClientHost, outcome: Outcome, modifiers: u32) {
+        self.state().last_modifiers = modifiers;
+        match outcome {
+            Outcome::Pressed(pressed) => self.press_widget(host, pressed, modifiers),
+            Outcome::Submitted(field) => self.submit_field(host, field),
+            _ => {}
+        }
+    }
+
+    /// Enter in a text field (`Outcome::Submitted`): the title box hands the
+    /// focus to the icon box (the jar's `EnterEditBox.onEnter`), and every other
+    /// field runs its own action as if its button was clicked. The edit-box
+    /// dialog's field commits the dialog; the edit screen's remaining fields
+    /// pair with their buttons.
+    fn submit_field(&self, host: &dyn ClientHost, field: WidgetId) {
+        let focus = {
+            let state = self.state();
+            let Some(screen) = state.screen.as_ref() else {
+                return;
+            };
+            if screen.edit_box.state.is_open() {
+                None
+            } else {
+                screen.field_of(field).and_then(runtime::enter_focus_target)
+            }
+        };
+        if let Some(target) = focus {
+            let mut state = self.state();
+            if let Some(screen) = state.screen.as_mut() {
+                let widget = screen.widget_of(target);
+                screen.widgets.set_focus(host, Some(widget));
+            }
+            return;
+        }
+        let which = {
+            let state = self.state();
+            let Some(screen) = state.screen.as_ref() else {
+                return;
+            };
+            if screen.edit_box.state.is_open() {
+                if screen.edit_box.field == field {
+                    "commit"
+                } else {
+                    ""
+                }
+            } else if screen.name == field {
+                "add"
+            } else if screen.mapping == field {
+                "add-entry"
+            } else if screen.entry_icon == field {
+                "set-icon"
+            } else {
+                ""
+            }
+        };
+        match which {
+            "commit" => self.commit_edit_box(),
+            "add" => self.add_from_field(),
+            "add-entry" => self.add_entry_from_field(),
+            "set-icon" => self.set_icon_from_field(host),
+            _ => {}
+        }
+    }
+
+    /// The bundle-name dialog's Commit (its button and Enter): the pure rule
+    /// adds the typed name through the manager and closes on success; the
+    /// notice reports the stored name or the refusal, and the field clears
+    /// only when a name landed.
+    fn commit_edit_box(&self) {
+        let text = {
+            let state = self.state();
+            let Some(screen) = state.screen.as_ref() else {
+                return;
+            };
+            screen
+                .edit_box
+                .widgets
+                .text_field(screen.edit_box.field)
+                .map(|field| field.value().to_owned())
+                .unwrap_or_default()
+        };
+        let result = {
+            let mut state = self.state();
+            let State {
+                manager, screen, ..
+            } = &mut *state;
+            let Some(screen) = screen.as_mut() else {
+                return;
+            };
+            screen.edit_box.state.commit(manager, &text)
+        };
+        let notice = match result {
+            Ok(name) => {
+                let mut state = self.state();
+                if let Some(screen) = state.screen.as_mut() {
+                    let view = &mut screen.edit_box;
+                    if let Some(field) = view.widgets.text_field_mut(view.field) {
+                        field.set_value("");
+                    }
+                }
+                format!("added {name}")
+            }
+            Err(err) => err,
+        };
+        self.state().notice = Some(notice);
+    }
+
+    /// The delete confirmation's Confirm (the jar's `ConfirmScreen` callback
+    /// with `true`): delete the captured bundle, close the dialog and notice
+    /// the deleted name or the refusal.
+    fn confirm_delete(&self) {
+        let result = {
+            let mut state = self.state();
+            let State {
+                manager, screen, ..
+            } = &mut *state;
+            match screen.as_mut() {
+                Some(screen) => screen.delete_confirm.state.confirm(manager),
+                None => Err("no delete to confirm".to_owned()),
+            }
+        };
+        let notice = match result {
+            Ok(name) => format!("deleted {name}"),
+            Err(err) => err,
+        };
+        self.state().notice = Some(notice);
+    }
+
+    /// The delete confirmation's Cancel (the jar's callback with `false`):
+    /// return to the edit screen and keep the bundle.
+    fn cancel_delete(&self) {
+        let mut state = self.state();
+        if let Some(screen) = state.screen.as_mut() {
+            screen.delete_confirm.state.cancel();
+        }
+        state.notice = Some("delete cancelled".to_owned());
+    }
+
+    /// A button press: the buttons act on the manager.
+    fn press_widget(&self, host: &dyn ClientHost, pressed: WidgetId, modifiers: u32) {
+        // The edit-box dialog owns its Commit button too (a click, or Enter on
+        // the focused button, arrives as Pressed rather than Submitted).
+        let edit_press = {
+            let state = self.state();
+            state.screen.as_ref().is_some_and(|screen| {
+                screen.edit_box.state.is_open() && screen.edit_box.commit == pressed
+            })
+        };
+        if edit_press {
+            self.commit_edit_box();
+            return;
+        }
+        // The delete confirmation owns its two buttons while it is open.
+        let confirm_press = {
+            let state = self.state();
+            state.screen.as_ref().and_then(|screen| {
+                if !screen.delete_confirm.state.is_open() {
+                    return None;
+                }
+                if screen.delete_confirm.confirm == pressed {
+                    Some(true)
+                } else if screen.delete_confirm.cancel == pressed {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(confirmed) = confirm_press {
+            if confirmed {
+                self.confirm_delete();
+            } else {
+                self.cancel_delete();
+            }
+            return;
+        }
+        // While the key-selection overlay is open it owns every press: a
+        // mapping button fills the edit screen's mapping field and closes the
+        // overlay, Back closes it, anything else is ignored.
+        let picker_press = {
+            let state = self.state();
+            match state.screen.as_ref() {
+                Some(screen) if screen.picker.open => {
+                    if screen.picker.back == pressed {
+                        Some(None)
+                    } else {
+                        screen
+                            .picker
+                            .mappings
+                            .iter()
+                            .find(|(_, id)| *id == pressed)
+                            .map(|(mapping, _)| Some(*mapping))
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(pick) = picker_press {
+            {
+                let mut state = self.state();
+                if let Some(screen) = state.screen.as_mut() {
+                    screen.picker.open = false;
+                    if let Some(mapping) = pick
+                        && let Some(field) = screen.widgets.text_field_mut(screen.mapping)
+                    {
+                        field.set_value(mapping);
+                    }
+                }
+            }
+            if let Some(mapping) = pick {
+                self.state().notice = Some(format!("picked {mapping}"));
+            }
+            return;
+        }
+        if self
+            .state()
+            .screen
+            .as_ref()
+            .is_some_and(|screen| screen.picker.open)
+        {
+            return;
+        }
         let which = {
             let state = self.state();
             let Some(screen) = state.screen.as_ref() else {
@@ -212,16 +819,54 @@ impl Mod {
             };
             if screen.add == pressed {
                 "add"
+            } else if screen.add_entry == pressed {
+                "add-entry"
+            } else if screen.remove_entry == pressed {
+                "remove-entry"
+            } else if screen.set_title == pressed {
+                "set-title"
+            } else if screen.set_icon == pressed {
+                "set-icon"
+            } else if screen.pick == pressed {
+                "pick"
+            } else if screen.move_entry == pressed {
+                "move-entry"
             } else if screen.next == pressed {
                 "next"
             } else if screen.delete == pressed {
                 "delete"
+            } else if screen.new_bundle == pressed {
+                "new-bundle"
             } else {
                 ""
             }
         };
         match which {
             "add" => self.add_from_field(),
+            "add-entry" => self.add_entry_from_field(),
+            "remove-entry" => {
+                let notice = match self.state().manager.remove_bookmarked_from_active() {
+                    Ok(removed) => format!("removed {removed}"),
+                    Err(err) => err,
+                };
+                self.state().notice = Some(notice);
+            }
+            "set-title" => self.set_title_from_field(),
+            "set-icon" => self.set_icon_from_field(host),
+            "pick" => {
+                let mut state = self.state();
+                if let Some(screen) = state.screen.as_mut() {
+                    screen.picker.open = true;
+                }
+            }
+            "move-entry" => {
+                let direction = runtime::direction_for_modifiers(modifiers);
+                let notice = match self.state().manager.move_bookmarked_in_active(direction) {
+                    Ok(moved) => format!("moved {moved}"),
+                    Err(err) => err,
+                };
+                self.state().notice = Some(notice);
+            }
             "next" => {
                 let mut state = self.state();
                 let bundles = state.manager.bundles().len();
@@ -245,25 +890,28 @@ impl Mod {
                 }
             }
             "delete" => {
-                let target = {
-                    let state = self.state();
-                    state.manager.active().map(|bundle| bundle.name.clone())
+                // The jar's cross button opens a ConfirmScreen instead of
+                // deleting: the dialog captures the bundle it asks about.
+                let opened = {
+                    let mut state = self.state();
+                    let State {
+                        manager, screen, ..
+                    } = &mut *state;
+                    screen
+                        .as_mut()
+                        .and_then(|screen| screen.delete_confirm.state.open(manager))
                 };
-                if let Some(name) = target {
-                    let deleted = {
-                        let mut state = self.state();
-                        let id = state
-                            .manager
-                            .active()
-                            .map(|bundle| bundle.id.clone())
-                            .unwrap_or_default();
-                        state.manager.delete(&id)
-                    };
-                    self.state().notice = Some(if deleted {
-                        format!("deleted {name}")
-                    } else {
-                        format!("could not delete {name}")
-                    });
+                self.state().notice = Some(match opened {
+                    Some(name) => format!("confirm delete {name}"),
+                    None => "no bundle selected".to_owned(),
+                });
+            }
+            "new-bundle" => {
+                let mut state = self.state();
+                if let Some(screen) = state.screen.as_mut() {
+                    screen.edit_box.state.open();
+                    let field = screen.edit_box.field;
+                    screen.edit_box.widgets.set_focus(host, Some(field));
                 }
             }
             _ => {}
@@ -276,6 +924,26 @@ impl Mod {
         line.push_str(" dispatch=");
         line.push_str(state.dispatched.as_deref().unwrap_or("-"));
         line.push_str(&format!(" triggers={}", state.triggers));
+        let title = state
+            .manager
+            .active()
+            .and_then(|bundle| bundle.entries.get(bundle.bookmark?))
+            .map_or("-", |entry| entry.title.as_str());
+        line.push_str(&format!(" title={title}"));
+        let icon = state
+            .manager
+            .active()
+            .and_then(|bundle| bundle.entries.get(bundle.bookmark?))
+            .map(|entry| entry.icon.as_str())
+            .filter(|icon| !icon.is_empty())
+            .unwrap_or("-");
+        line.push_str(&format!(" icon={icon}"));
+        let confirm = state
+            .screen
+            .as_ref()
+            .and_then(|screen| screen.delete_confirm.state.target_name())
+            .unwrap_or("-");
+        line.push_str(&format!(" confirm={confirm}"));
         if let Some(notice) = state.notice.as_deref() {
             line.push_str(&format!(" notice={notice}"));
         }
@@ -284,11 +952,21 @@ impl Mod {
             .active()
             .and_then(|bundle| RadialMenu::highlight(bundle.entries.len(), bundle.bookmark))
             .map_or_else(|| "-".to_owned(), |w| w.to_string());
+        let hover = state
+            .hovered
+            .map_or_else(|| "-".to_owned(), |index| index.to_string());
+        let grow = state.hovered.map_or(0, |index| state.hover.grow(index));
         line.push_str(&format!(
-            " radial={} toggle={} release={} wedge={wedge} takeover={} held={} presses={}",
+            " radial={} toggle={} release={} strict={} clip={} font={:.1} gui={}x{} mods={} wedge={wedge} hover={hover} grow={grow} takeover={} held={} presses={}",
             if state.radial.open { "open" } else { "closed" },
             u8::from(state.radial.toggle),
             u8::from(state.radial.trigger_on_release),
+            u8::from(!state.manager.ignore_invalid_key_checks()),
+            u8::from(state.radial.clip_mouse_to_menu),
+            state.radial.font_size(),
+            state.gui_size[0],
+            state.gui_size[1],
+            state.last_modifiers,
             if !state.priority.enabled() {
                 "off"
             } else if state.priority.engaged() {
@@ -296,7 +974,7 @@ impl Mod {
             } else {
                 "idle"
             },
-            state.priority.tick_held(),
+            state.priority.tick_held() + state.radial.hold_count(),
             state.priority.presses()
         ));
         format!(
@@ -352,7 +1030,7 @@ impl Hooks for Mod {
             let (keys, bookmark) = {
                 let state = self.state();
                 state.manager.active().map_or_else(
-                    || (Vec::new(), 0),
+                    || (Vec::new(), None),
                     |bundle| {
                         (
                             bundle.entries.iter().map(|e| e.key.clone()).collect(),
@@ -411,7 +1089,17 @@ impl Hooks for Mod {
         // The jar's default `toggleMenu = false` keeps the ring open only while
         // the bundle key is held; a toggled ring waits for a second press.
         if !trigger {
+            let was_open = { self.state().radial.open };
             self.state().radial.release();
+            let still_open = { self.state().radial.open };
+            // `close` runs `restoreAll`: a mapping the overlay was holding is
+            // let go when the ring closes.
+            if was_open && !still_open {
+                let held = { self.state().radial.let_go() };
+                if let Some(key) = held {
+                    let _ = host.set_mapping_down(&key, false);
+                }
+            }
         }
 
         // `tickHeld`: `mapping` is the pinned read for a held vanilla key (the
@@ -434,6 +1122,31 @@ impl Hooks for Mod {
         if let Some(key) = reassert {
             let _ = host.set_mapping_down(&key, true);
         }
+
+        // The client config follows every change: one write when the text
+        // differs from the last saved one (the pin reloads a changed file once
+        // a second and fires nothing for an unchanged one).
+        self.persist(&*host);
+    }
+
+    /// The mod's one client config: the bundles, the active bundle and the four
+    /// `KBClientConfig` options, in `config/keybindbundles-client.json`. The
+    /// pin writes this default text when the file is missing and hands the
+    /// text back through `config_loading`.
+    fn register_configs(&self, _host: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
+        let default = self.config_text();
+        let config = Config::new(MOD_ID, ConfigKind::Client, &default).file(runtime::CONFIG_FILE);
+        event.configs.push(config);
+    }
+
+    /// Our config was read: restore the bundles, the active bundle and the options.
+    fn config_loading(&self, _host: HostSide<'_>, event: &mut ConfigLoadingEvent<'_>) {
+        self.apply_config(event.config.mod_id.as_str(), event.config.text.as_str());
+    }
+
+    /// Our config file changed on disk: apply its new text.
+    fn config_reloading(&self, _host: HostSide<'_>, event: &mut ConfigReloadingEvent<'_>) {
+        self.apply_config(event.config.mod_id.as_str(), event.config.text.as_str());
     }
 
     /// A physical press of a mapping the active bundle holds is taken over:
@@ -478,6 +1191,98 @@ impl Hooks for Mod {
         }
     }
 
+    /// The jar's `KeybindSelectionOverlay.mouseClick`: while the ring is up it
+    /// owns every mouse button, as its screen did. The left button presses and
+    /// holds the hovered entry's mapping until its release; the right button
+    /// moves the bookmark to it on release.
+    fn mouse_button_pre(&self, host: &mut dyn ClientHost, event: &mut MouseButtonPreEvent) -> Flow {
+        let (open, gui, entries) = {
+            let state = self.state();
+            let mut entries = Vec::new();
+            if let Some(bundle) = state.manager.active() {
+                for entry in &bundle.entries {
+                    entries.push(entry.key.clone());
+                }
+            }
+            (state.radial.open, state.gui_size, entries)
+        };
+        if !open {
+            return Flow::Continue;
+        }
+        // The jar's release runs before its distance check, so a held mapping
+        // is let go even when the cursor has left the ring. A picked release
+        // also closes a toggled ring (`closeAndGrabMouse(false)`), the
+        // `toggleMenu` rule.
+        if (event.button, event.pressed) == (0, false) {
+            let picked = { self.state().radial.release_picked() };
+            if let Some((key, closed)) = picked {
+                let _ = host.set_mapping_down(&key, false);
+                let count = self.state().priority.tick_held();
+                if closed {
+                    // `close` runs `clearState`: the hover animation and the
+                    // hovered wedge are forgotten with the ring.
+                    let mut state = self.state();
+                    state.hover.clear();
+                    state.hovered = None;
+                }
+                Self::say(host, format!("keybindbundles: released {key} held={count}"));
+            }
+            return Flow::Cancel;
+        }
+        let hovered = RadialMenu::hovered(
+            host.cursor(),
+            [gui[0] as f32, gui[1] as f32],
+            entries.len(),
+            false,
+        );
+        let Some(index) = hovered else {
+            return Flow::Cancel;
+        };
+        match (event.button, event.pressed) {
+            // The jar toggles the bookmark on the right button's release: a
+            // click on the bookmarked wedge clears it (the jar's -1), any other
+            // wedge takes it.
+            (1, false) => {
+                let mut state = self.state();
+                let id = state.manager.active().map(|bundle| bundle.id.clone());
+                if let Some(id) = id {
+                    let _ = state.manager.toggle_bookmark(&id, index);
+                }
+            }
+            // The jar presses the hovered mapping down and clicks it on the
+            // left press; the release above lets it go.
+            (0, true) => {
+                let key = entries[index].clone();
+                let held = { self.state().radial.hold(&key).map(str::to_owned) };
+                if let Some(key) = held {
+                    let _ = host.set_mapping_down(&key, true);
+                    let count = self.state().priority.tick_held() + 1;
+                    Self::say(host, format!("keybindbundles: holding {key} held={count}"));
+                }
+                match host.click_mapping(&key) {
+                    Ok(()) => {
+                        {
+                            let mut state = self.state();
+                            state.dispatched = Some(key.clone());
+                            state.triggers += 1;
+                        }
+                        Self::say(host, format!("keybindbundles: dispatched {key}"));
+                    }
+                    Err(err) => {
+                        {
+                            let mut state = self.state();
+                            state.dispatched = None;
+                            state.notice = Some(format!("could not dispatch {key}"));
+                        }
+                        Self::say(host, format!("keybindbundles: dispatch refused {err:?}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Flow::Cancel
+    }
+
     /// `/keybindbundles …`: the parsed readout the harness asserts.
     fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
         let mut words = event.command.split_whitespace();
@@ -492,7 +1297,7 @@ impl Hooks for Mod {
             "status" => Self::say(host, self.status()),
             "help" => Self::say(
                 host,
-                "/keybindbundles open|close|status|add NAME|select NAME|delete NAME|key NAME MAPPING|bookmark NAME INDEX|toggle-menu|trigger-on-release|takeover on|off|trigger",
+                "/keybindbundles open|close|status|add NAME|select NAME|delete NAME|key NAME MAPPING|bookmark NAME INDEX|toggle-menu|trigger-on-release|ignore-invalid-key-checks|clip-mouse-to-menu|font-size [VALUE]|takeover on|off|trigger",
             ),
             "takeover" => {
                 let enable = match rest.first().map(|s| &s[..]) {
@@ -533,6 +1338,44 @@ impl Hooks for Mod {
                     state.radial.trigger_on_release
                 };
                 Self::say(host, format!("keybindbundles: trigger-on-release={on}"));
+            }
+            "ignore-invalid-key-checks" => {
+                let on = {
+                    let mut state = self.state();
+                    let on = !state.manager.ignore_invalid_key_checks();
+                    state.manager.set_ignore_invalid_key_checks(on);
+                    on
+                };
+                Self::say(
+                    host,
+                    format!("keybindbundles: ignore-invalid-key-checks={on}"),
+                );
+            }
+            "clip-mouse-to-menu" => {
+                let on = {
+                    let mut state = self.state();
+                    state.radial.clip_mouse_to_menu = !state.radial.clip_mouse_to_menu;
+                    state.radial.clip_mouse_to_menu
+                };
+                Self::say(host, format!("keybindbundles: clip-mouse-to-menu={on}"));
+            }
+            "font-size" => {
+                // The jar's FONT_SIZE is a defineInRange double: a given value
+                // is clamped to 0.1-2, no value reports the current one.
+                let reply = match rest.first() {
+                    Some(text) => match runtime::font_size_from_text(text) {
+                        Ok(tenths) => {
+                            let value = self.state().radial.set_font_size_tenths(tenths);
+                            format!("font-size={:.1}", f32::from(value) / 10.0)
+                        }
+                        Err(err) => {
+                            Self::say(host, format!("keybindbundles: {err}"));
+                            return Flow::Cancel;
+                        }
+                    },
+                    None => format!("font-size={:.1}", self.state().radial.font_size()),
+                };
+                Self::say(host, format!("keybindbundles: {reply}"));
             }
             "add" => {
                 let name = rest.join(" ");
@@ -660,7 +1503,7 @@ impl Hooks for Mod {
             let Some(screen) = state.screen.as_mut() else {
                 return Flow::Continue;
             };
-            screen.widgets.char_typed(host, event.c)
+            screen.active_widgets().char_typed(host, event.c)
         };
         if outcome.handled() {
             Flow::Cancel
@@ -674,7 +1517,24 @@ impl Hooks for Mod {
         host: &dyn ClientHost,
         event: &mut ScreenKeyPressedPreEvent<'_>,
     ) -> Flow {
-        if !self.is_open(host) || event.key == "key.keyboard.escape" {
+        if !self.is_open(host) {
+            return Flow::Continue;
+        }
+        if event.key == "key.keyboard.escape" {
+            // Escape leaves the topmost view first: the edit-box dialog and
+            // the delete confirmation return to the edit screen (the jar's
+            // Screen closes them); elsewhere it closes the whole mod screen.
+            let mut state = self.state();
+            if let Some(screen) = state.screen.as_mut() {
+                if screen.edit_box.state.is_open() {
+                    screen.edit_box.state.close();
+                    return Flow::Cancel;
+                }
+                if screen.delete_confirm.state.is_open() {
+                    screen.delete_confirm.state.cancel();
+                    return Flow::Cancel;
+                }
+            }
             return Flow::Continue;
         }
         let outcome = {
@@ -682,9 +1542,11 @@ impl Hooks for Mod {
             let Some(screen) = state.screen.as_mut() else {
                 return Flow::Continue;
             };
-            screen.widgets.key_pressed(host, event.key, event.modifiers)
+            screen
+                .active_widgets()
+                .key_pressed(host, event.key, event.modifiers)
         };
-        self.press(outcome);
+        self.press(host, outcome, event.modifiers);
         if outcome.handled() {
             Flow::Cancel
         } else {
@@ -705,11 +1567,14 @@ impl Hooks for Mod {
             let Some(screen) = state.screen.as_mut() else {
                 return Flow::Continue;
             };
-            screen
-                .widgets
-                .mouse_pressed(host, event.screen.mouse, event.button, event.modifiers)
+            screen.active_widgets().mouse_pressed(
+                host,
+                event.screen.mouse,
+                event.button,
+                event.modifiers,
+            )
         };
-        self.press(outcome);
+        self.press(host, outcome, event.modifiers);
         if outcome.handled() {
             Flow::Cancel
         } else {
@@ -730,7 +1595,7 @@ impl Hooks for Mod {
             let Some(screen) = state.screen.as_mut() else {
                 return Flow::Continue;
             };
-            screen.widgets.mouse_released(event.button)
+            screen.active_widgets().mouse_released(event.button)
         };
         if outcome.handled() {
             Flow::Cancel
@@ -753,7 +1618,7 @@ impl Hooks for Mod {
                 return Flow::Continue;
             };
             screen
-                .widgets
+                .active_widgets()
                 .mouse_dragged(host, event.screen.mouse, event.button)
         };
         if outcome.handled() {
@@ -770,7 +1635,7 @@ impl Hooks for Mod {
             return;
         }
         let mut state = self.state();
-        let bundles: Vec<(String, usize, usize, bool)> = state
+        let bundles: Vec<(String, usize, Option<usize>, bool)> = state
             .manager
             .bundles()
             .iter()
@@ -788,12 +1653,183 @@ impl Hooks for Mod {
         let Some(screen) = state.screen.as_mut() else {
             return;
         };
+        // The key-selection overlay replaces the edit widgets while it is
+        // open: only its own buttons are drawn, so `ctl ui` lists exactly what
+        // can be clicked and input can never reach a hidden widget.
+        if screen.picker.open {
+            let draw = &mut *event.draw;
+            let [width, height] = draw.size();
+            let frame_y = (height * PANEL_TOP_FRACTION).floor().max(0.0);
+            let rows = screen.picker.mappings.len().div_ceil(3);
+            let frame_h = PANEL_PAD
+                + TITLE_HEIGHT
+                + rows as f32 * (FIELD_HEIGHT + PANEL_PAD)
+                + FIELD_HEIGHT
+                + PANEL_PAD;
+            let frame = [
+                ((width - PANEL_WIDTH) / 2.0).floor().max(0.0),
+                frame_y,
+                PANEL_WIDTH,
+                frame_h,
+            ];
+            draw.fill(frame, PANEL_COLOUR);
+            draw.text(
+                "Pick a key",
+                [frame[0] + PANEL_PAD, frame[1] + PANEL_PAD],
+                LABEL_COLOUR,
+                true,
+            );
+            for index in 0..screen.picker.mappings.len() {
+                let id = screen.picker.mappings[index].1;
+                let col = index % 3;
+                let row = index / 3;
+                if let Some(button) = screen.picker.widgets.button_mut(id) {
+                    button.rect = [
+                        frame[0] + PANEL_PAD + col as f32 * (BUTTON_WIDTH + BUTTON_GAP),
+                        frame[1]
+                            + PANEL_PAD
+                            + TITLE_HEIGHT
+                            + row as f32 * (FIELD_HEIGHT + PANEL_PAD),
+                        BUTTON_WIDTH,
+                        FIELD_HEIGHT,
+                    ];
+                }
+            }
+            let back = screen.picker.back;
+            if let Some(button) = screen.picker.widgets.button_mut(back) {
+                button.rect = [
+                    frame[0] + (frame[2] - BUTTON_WIDTH) / 2.0,
+                    frame[1] + PANEL_PAD + TITLE_HEIGHT + rows as f32 * (FIELD_HEIGHT + PANEL_PAD),
+                    BUTTON_WIDTH,
+                    FIELD_HEIGHT,
+                ];
+            }
+            let _ = screen.picker.widgets.draw(draw, host, event.screen.mouse);
+            return;
+        }
+        // The jar's EditBoxScreen: one text box and its Done button, with the
+        // edit screen behind it inert until the dialog closes.
+        if screen.edit_box.state.is_open() {
+            let draw = &mut *event.draw;
+            let [width, height] = draw.size();
+            let frame_y = (height * PANEL_TOP_FRACTION).floor().max(0.0);
+            let frame_h = PANEL_PAD + TITLE_HEIGHT + FIELD_HEIGHT + PANEL_PAD;
+            let frame = [
+                ((width - PANEL_WIDTH) / 2.0).floor().max(0.0),
+                frame_y,
+                PANEL_WIDTH,
+                frame_h,
+            ];
+            draw.fill(frame, PANEL_COLOUR);
+            draw.text(
+                "Insert key bundle name",
+                [frame[0] + PANEL_PAD, frame[1] + PANEL_PAD],
+                LABEL_COLOUR,
+                true,
+            );
+            let field_rect = [
+                frame[0] + PANEL_PAD,
+                frame[1] + PANEL_PAD + TITLE_HEIGHT,
+                frame[2] - PANEL_PAD * 2.0 - BUTTON_WIDTH - BUTTON_GAP,
+                FIELD_HEIGHT,
+            ];
+            let commit_rect = [
+                frame[0] + frame[2] - PANEL_PAD - BUTTON_WIDTH,
+                field_rect[1],
+                BUTTON_WIDTH,
+                FIELD_HEIGHT,
+            ];
+            if let Some(field) = screen
+                .edit_box
+                .widgets
+                .text_field_mut(screen.edit_box.field)
+            {
+                field.rect = field_rect;
+                field.suggestion = Some("Insert key bundle name".to_owned());
+            }
+            if let Some(button) = screen.edit_box.widgets.button_mut(screen.edit_box.commit) {
+                button.rect = commit_rect;
+                button.label = Text::literal("Commit");
+            }
+            let _ = screen.edit_box.widgets.draw(draw, host, event.screen.mouse);
+            return;
+        }
+        // The jar's ConfirmScreen: deleting a bundle asks first; the edit
+        // screen behind it is inert until Confirm or Cancel.
+        if screen.delete_confirm.state.is_open() {
+            let draw = &mut *event.draw;
+            let [width, height] = draw.size();
+            let frame_y = (height * PANEL_TOP_FRACTION).floor().max(0.0);
+            let frame_h =
+                PANEL_PAD + TITLE_HEIGHT + FIELD_HEIGHT + PANEL_PAD + FIELD_HEIGHT + PANEL_PAD;
+            let frame = [
+                ((width - PANEL_WIDTH) / 2.0).floor().max(0.0),
+                frame_y,
+                PANEL_WIDTH,
+                frame_h,
+            ];
+            draw.fill(frame, PANEL_COLOUR);
+            draw.text(
+                "Delete key bundle?",
+                [frame[0] + PANEL_PAD, frame[1] + PANEL_PAD],
+                LABEL_COLOUR,
+                true,
+            );
+            let name = screen.delete_confirm.state.target_name().unwrap_or("-");
+            let message = format!("This removes {name} and all its entries.");
+            draw.text(
+                &message,
+                [frame[0] + PANEL_PAD, frame[1] + PANEL_PAD + TITLE_HEIGHT],
+                MUTED_COLOUR,
+                false,
+            );
+            let button_y = frame[1] + PANEL_PAD + TITLE_HEIGHT + FIELD_HEIGHT + PANEL_PAD;
+            let confirm_rect = [frame[0] + PANEL_PAD, button_y, BUTTON_WIDTH, FIELD_HEIGHT];
+            let cancel_rect = [
+                frame[0] + frame[2] - PANEL_PAD - BUTTON_WIDTH,
+                button_y,
+                BUTTON_WIDTH,
+                FIELD_HEIGHT,
+            ];
+            if let Some(button) = screen
+                .delete_confirm
+                .widgets
+                .button_mut(screen.delete_confirm.confirm)
+            {
+                button.rect = confirm_rect;
+                button.label = Text::literal("Confirm");
+            }
+            if let Some(button) = screen
+                .delete_confirm
+                .widgets
+                .button_mut(screen.delete_confirm.cancel)
+            {
+                button.rect = cancel_rect;
+                button.label = Text::literal("Cancel");
+            }
+            let _ = screen
+                .delete_confirm
+                .widgets
+                .draw(draw, host, event.screen.mouse);
+            return;
+        }
         let Screen {
             widgets,
             name,
             add,
+            mapping,
+            add_entry,
+            remove_entry,
+            move_entry,
+            entry_title,
+            set_title,
+            entry_icon,
+            set_icon,
+            pick,
             next,
             delete,
+            new_bundle,
+            ..
         } = screen;
         let draw = &mut *event.draw;
         let [width, height] = draw.size();
@@ -801,14 +1837,26 @@ impl Hooks for Mod {
         let body = TITLE_HEIGHT
             + FIELD_HEIGHT
             + PANEL_PAD
+            + FIELD_HEIGHT
+            + PANEL_PAD
+            + FIELD_HEIGHT
+            + PANEL_PAD
+            + FIELD_HEIGHT
+            + PANEL_PAD
             + (rows as f32) * ROW_HEIGHT
             + FIELD_HEIGHT
+            + PANEL_PAD
+            + FIELD_HEIGHT
             + PANEL_PAD;
+        let frame_y = (height * PANEL_TOP_FRACTION).floor().max(0.0);
+        // Cap the panel to the screen: with many bundles the natural height
+        // overflows and the game culls the bottom-row widgets from `ctl ui`.
+        let frame_h = (PANEL_PAD + body + PANEL_PAD).min((height - frame_y - 2.0).max(0.0));
         let frame = [
             ((width - PANEL_WIDTH) / 2.0).floor().max(0.0),
-            (height * PANEL_TOP_FRACTION).floor().max(0.0),
+            frame_y,
             PANEL_WIDTH,
-            PANEL_PAD + body + PANEL_PAD,
+            frame_h,
         ];
         draw.fill(frame, PANEL_COLOUR);
         draw.text(
@@ -837,8 +1885,53 @@ impl Hooks for Mod {
             button.rect = button_rect;
             button.label = Text::literal("Add key bundle");
         }
+        let mapping_rect = [
+            field_rect[0],
+            field_rect[1] + FIELD_HEIGHT + PANEL_PAD,
+            field_rect[2],
+            FIELD_HEIGHT,
+        ];
+        let mapping_button_rect = [button_rect[0], mapping_rect[1], BUTTON_WIDTH, FIELD_HEIGHT];
+        if let Some(field) = widgets.text_field_mut(*mapping) {
+            field.rect = mapping_rect;
+            field.suggestion = Some("Insert mapping name (e.g. key.jump)".to_owned());
+        }
+        if let Some(button) = widgets.button_mut(*add_entry) {
+            button.rect = mapping_button_rect;
+            button.label = Text::literal("Add entry");
+        }
+        let title_rect = [
+            field_rect[0],
+            mapping_rect[1] + FIELD_HEIGHT + PANEL_PAD,
+            field_rect[2],
+            FIELD_HEIGHT,
+        ];
+        let title_button_rect = [button_rect[0], title_rect[1], BUTTON_WIDTH, FIELD_HEIGHT];
+        if let Some(field) = widgets.text_field_mut(*entry_title) {
+            field.rect = title_rect;
+            field.suggestion = Some("Insert entry title".to_owned());
+        }
+        if let Some(button) = widgets.button_mut(*set_title) {
+            button.rect = title_button_rect;
+            button.label = Text::literal("Set title");
+        }
+        let icon_rect = [
+            field_rect[0],
+            title_rect[1] + FIELD_HEIGHT + PANEL_PAD,
+            field_rect[2],
+            FIELD_HEIGHT,
+        ];
+        let icon_button_rect = [button_rect[0], icon_rect[1], BUTTON_WIDTH, FIELD_HEIGHT];
+        if let Some(field) = widgets.text_field_mut(*entry_icon) {
+            field.rect = icon_rect;
+            field.suggestion = Some("Insert icon item id (e.g. minecraft:stone)".to_owned());
+        }
+        if let Some(button) = widgets.button_mut(*set_icon) {
+            button.rect = icon_button_rect;
+            button.label = Text::literal("Set icon");
+        }
         let row_button_rect = |which: usize| -> [f32; 4] {
-            let count = 2.0 * BUTTON_WIDTH + BUTTON_GAP;
+            let count = 3.0 * BUTTON_WIDTH + 2.0 * BUTTON_GAP;
             let start = frame[0] + (frame[2] - count) / 2.0;
             [
                 start + which as f32 * (BUTTON_WIDTH + BUTTON_GAP),
@@ -847,6 +1940,28 @@ impl Hooks for Mod {
                 FIELD_HEIGHT,
             ]
         };
+        let gesture_button_rect = |which: usize| -> [f32; 4] {
+            let count = 3.0 * BUTTON_WIDTH + 2.0 * BUTTON_GAP;
+            let start = frame[0] + (frame[2] - count) / 2.0;
+            [
+                start + which as f32 * (BUTTON_WIDTH + BUTTON_GAP),
+                frame[1] + frame[3] - PANEL_PAD - FIELD_HEIGHT - PANEL_PAD - FIELD_HEIGHT,
+                BUTTON_WIDTH,
+                FIELD_HEIGHT,
+            ]
+        };
+        if let Some(button) = widgets.button_mut(*remove_entry) {
+            button.rect = gesture_button_rect(0);
+            button.label = Text::literal("Remove entry");
+        }
+        if let Some(button) = widgets.button_mut(*move_entry) {
+            button.rect = gesture_button_rect(1);
+            button.label = Text::literal("Move entry");
+        }
+        if let Some(button) = widgets.button_mut(*pick) {
+            button.rect = gesture_button_rect(2);
+            button.label = Text::literal("Pick key");
+        }
         if let Some(button) = widgets.button_mut(*next) {
             button.rect = row_button_rect(0);
             button.label = Text::literal("Select");
@@ -855,10 +1970,24 @@ impl Hooks for Mod {
             button.rect = row_button_rect(1);
             button.label = Text::literal("Delete");
         }
+        if let Some(button) = widgets.button_mut(*new_bundle) {
+            button.rect = row_button_rect(2);
+            button.label = Text::literal("New bundle");
+        }
         if widgets.draw(draw, host, event.screen.mouse).is_err() {
             return;
         }
-        let first_row = frame[1] + PANEL_PAD + TITLE_HEIGHT + FIELD_HEIGHT + PANEL_PAD;
+        let first_row = frame[1]
+            + PANEL_PAD
+            + TITLE_HEIGHT
+            + FIELD_HEIGHT
+            + PANEL_PAD
+            + FIELD_HEIGHT
+            + PANEL_PAD
+            + FIELD_HEIGHT
+            + PANEL_PAD
+            + FIELD_HEIGHT
+            + PANEL_PAD;
         if empty {
             draw.text(
                 "No bundles yet - add one above",
@@ -875,6 +2004,11 @@ impl Hooks for Mod {
                 LABEL_COLOUR
             };
             let marker = if *is_active { "* " } else { "  " };
+            // The jar's screen shows the raw int: -1 is no bookmark.
+            let bookmark = match *bookmark {
+                Some(at) => at.to_string(),
+                None => "-1".to_owned(),
+            };
             let line = format!("{marker}{name} [{entries} keys, #{bookmark}]");
             draw.text(&line, [frame[0] + PANEL_PAD, y], colour, *is_active);
         }
@@ -893,41 +2027,101 @@ impl Hooks for Mod {
     }
 
     /// The radial ring. The pure rule fixes each wedge's sample band as a
-    /// fraction of the GUI and names the highlighted wedge; the host only turns
-    /// those fractions into pixels and paints them. Nothing is drawn for a
-    /// single-entry bundle, so the screenshot oracle can fail.
-    fn gui_layer_draw(&self, _: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
+    /// torus sector in GUI pixels, names the highlighted wedge and lays out the
+    /// entry's title and icon; the host only turns those into pixels and
+    /// paints them. A single-entry ring is painted too when its bookmark is
+    /// cleared (the jar's -1), so the screenshot oracle can fail.
+    fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
         if event.layer != RADIAL_LAYER_ID {
             return;
         }
-        let (open, count, bookmark) = {
+        let [width, height] = event.draw.size();
+        let cursor = host.cursor();
+        let now = host.millis();
+        {
+            let mut state = self.state();
+            state.gui_size = [width.max(0.0) as u32, height.max(0.0) as u32];
+        }
+        let (open, entries, bookmark, menu) = {
             let state = self.state();
-            let active = state.manager.active();
-            (
-                state.radial.open,
-                active.map_or(0, |bundle| bundle.entries.len()),
-                active.map_or(0, |bundle| bundle.bookmark),
-            )
+            let entries: Vec<(String, String)> = state
+                .manager
+                .active()
+                .map(|bundle| {
+                    bundle
+                        .entries
+                        .iter()
+                        .map(|entry| (entry.title.clone(), entry.icon.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let bookmark = state.manager.active().and_then(|bundle| bundle.bookmark);
+            let menu = state.radial.clone();
+            let open = state.radial.open;
+            (open, entries, bookmark, menu)
         };
         if !open {
+            let mut state = self.state();
+            state.hover.clear();
+            state.hovered = None;
             return;
         }
-        let Some(highlight) = RadialMenu::highlight(count, bookmark) else {
-            return;
+        let highlight = RadialMenu::highlight(entries.len(), bookmark);
+        // The jar's `render` reads the cursor each frame and feeds
+        // `getElementUnderMouse(!trackOffCircleMouse())`; `trackOffCircleMouse`
+        // is true by default, so the overlay keeps selecting past `OUTER`.
+        let hovered = RadialMenu::hovered(cursor, [width, height], entries.len(), false);
+        let outers: Vec<f32> = {
+            let mut state = self.state();
+            state.hovered = hovered;
+            state.hover.tick(now, hovered, entries.len());
+            (0..entries.len())
+                .map(|index| state.hover.outer_radius(index))
+                .collect()
         };
-        let [width, height] = event.draw.size();
-        for index in 0..count {
-            let Some([x, y, w, h]) = RadialMenu::band(index, count) else {
+        for (index, (title, icon)) in entries.iter().enumerate() {
+            // The jar's wedge: an annular sector of quads around the centre,
+            // painted at 0.6 (0.7 for the hovered or highlighted wedge).
+            let colour = RadialMenu::segment_color(index, entries.len(), hovered, highlight);
+            let alpha = RadialMenu::wedge_alpha(index, hovered, highlight);
+            let argb = wedge_fill(colour, alpha);
+            for quad in RadialMenu::torus_quads_at(index, entries.len(), outers[index]) {
+                let points = quad.map(|[x, y]| [x + width / 2.0, y + height / 2.0]);
+                event.draw.quad(points, argb);
+            }
+            let stack = Self::icon_stack(host, icon);
+            let label = menu.label(
+                index,
+                entries.len(),
+                title,
+                stack.is_some(),
+                [width, height],
+                |text| event.draw.text_width(text),
+            );
+            let Some(label) = label else {
                 continue;
             };
-            let colour = if index == highlight {
-                RADIAL_HIGHLIGHT
-            } else {
-                RADIAL_WEDGE
-            };
-            event
-                .draw
-                .fill([x * width, y * height, w * width, h * height], colour);
+            if let (Some(at), Some(stack)) = (label.icon, stack.as_ref()) {
+                let at = [at[0] as f32, at[1] as f32];
+                let _ = event.draw.item_stack(stack, at, RADIAL_ICON_SIZE);
+            }
+            // The jar translates to the wedge middle, scales by FONT_SIZE and
+            // draws every line in that space.
+            let mut draws = vec![GuiDraw::Push(vec![
+                PoseOp::Translate(label.centre[0], label.centre[1]),
+                PoseOp::Scale(menu.font_size(), menu.font_size()),
+            ])];
+            for line in &label.lines {
+                draws.push(GuiDraw::Text {
+                    text: Text::literal(line.text.clone()),
+                    x: line.at[0],
+                    y: line.at[1],
+                    color: RADIAL_LABEL_COLOUR,
+                    shadow: true,
+                });
+            }
+            draws.push(GuiDraw::Pop);
+            let _ = event.draw.gui_paint(&draws);
         }
     }
 }
